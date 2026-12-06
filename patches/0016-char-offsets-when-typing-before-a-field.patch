@@ -1,0 +1,25 @@
+diff --git a/src/document_core/queries/field_query.rs b/src/document_core/queries/field_query.rs
+index e76e10c..84f79dc 100644
+--- a/src/document_core/queries/field_query.rs
++++ b/src/document_core/queries/field_query.rs
+@@ -2770,7 +2770,19 @@ pub(crate) fn rebuild_char_offsets(para: &mut Paragraph) {
+     } else {
+         para.controls.len()
+     }
+-    .min(para.controls.len());
++    .min(para.controls.len())
++    // [hwpedit] a field that now starts after the first character (text typed before
++    // it at offset 0) is no longer "before the text", even though the stale first
++    // offset still counts its slot; otherwise the new characters get offsets past the
++    // FIELD_BEGIN slot and char shapes applied to them miss the text after saving
++    .min(
++        para.field_ranges
++            .iter()
++            .filter(|fr| fr.start_char_idx > 0)
++            .map(|fr| fr.control_idx)
++            .min()
++            .unwrap_or(usize::MAX),
++    );
+ 
+     // FIELD_BEGIN: 이미 char_offsets의 첫 갭에 포함된 선행 컨트롤은 보존하고,
+     // 새로 삽입된 시작 위치 필드는 첫 문자 앞에도 갭을 추가해야 한다.

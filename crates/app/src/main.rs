@@ -80,9 +80,10 @@ fn active_editor(app: &adw::Application) -> Option<Rc<Editor>> {
 
 fn open_dialog(app: &adw::Application) {
     let filter = gtk::FileFilter::new();
-    filter.set_name(Some("한글 문서 (*.hwp, *.hwpx)"));
+    filter.set_name(Some("한글 문서 (*.hwp, *.hwpx, *.hml)"));
     filter.add_suffix("hwp");
     filter.add_suffix("hwpx");
+    filter.add_suffix("hml");
     let filters = gio::ListStore::new::<gtk::FileFilter>();
     filters.append(&filter);
     let dialog = gtk::FileDialog::builder()

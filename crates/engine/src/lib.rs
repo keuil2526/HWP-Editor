@@ -4,6 +4,7 @@
 //! types, tracks whether the user changed anything, and refuses serializer
 //! output that rhwp itself reports as lossy.
 
+mod hwpx_merge;
 pub mod loss;
 
 use hwpedit_core::Format;
@@ -539,6 +540,10 @@ pub struct Document {
     /// The syllable being composed, put in the text so what follows moves as it will
     /// (see [`Document::set_preedit`]); undone from a snapshot, never saved.
     preedit: Option<Preedit>,
+    /// The HWPX file as opened, and rhwp's output for it unedited (made on first save):
+    /// saving keeps the original bytes of whatever the edit did not touch.
+    hwpx_source: Option<std::rc::Rc<[u8]>>,
+    hwpx_base: std::cell::OnceCell<Option<Vec<u8>>>,
 }
 
 /// How [`Document::set_preedit`] puts the composed text in, matching how the
@@ -579,7 +584,19 @@ impl Document {
             removed: loss::Inventory::new(),
             sel_cache: Default::default(),
             preedit: None,
+            hwpx_source: (format == Format::Hwpx).then(|| bytes.into()),
+            hwpx_base: Default::default(),
         })
+    }
+
+    /// Older formats rhwp reads but cannot write ("HWP 3.0", "HML"); `None` otherwise.
+    pub fn legacy_kind(bytes: &[u8]) -> Option<&'static str> {
+        use rhwp::parser::{detect_format, FileFormat};
+        match detect_format(bytes) {
+            FileFormat::Hwp3 => Some("HWP 3.0"),
+            FileFormat::Hml => Some("HML"),
+            _ => None,
+        }
     }
 
     /// A new document from rhwp's Hancom-made blank template.
@@ -598,6 +615,8 @@ impl Document {
             removed: loss::Inventory::new(),
             sel_cache: Default::default(),
             preedit: None,
+            hwpx_source: None,
+            hwpx_base: Default::default(),
         })
     }
 
@@ -4237,7 +4256,34 @@ impl Document {
                 report.to_json()
             )));
         }
-        Ok(Serialized(bytes))
+        Ok(Serialized(match format {
+            Format::Hwpx => self.keep_unedited_hwpx(bytes),
+            Format::Hwp => bytes,
+        }))
+    }
+
+    /// rhwp's HWPX output with everything the edits did not touch put back as it was in
+    /// the opened file (see `hwpx_merge`). Used only when rhwp reads the merged package
+    /// exactly as it reads its own output; otherwise rhwp's output as is.
+    fn keep_unedited_hwpx(&self, new: Vec<u8>) -> Vec<u8> {
+        let Some(src) = &self.hwpx_source else {
+            return new;
+        };
+        let again = |b: &[u8]| {
+            DocumentCore::from_bytes(b)
+                .ok()
+                .and_then(|c| c.export_hwpx_native().ok())
+        };
+        let Some(base) = self.hwpx_base.get_or_init(|| again(src)) else {
+            return new;
+        };
+        let Ok(merged) = hwpx_merge::merge(src, base, &new) else {
+            return new;
+        };
+        match (again(&merged), again(&new)) {
+            (Some(a), Some(b)) if hwpx_merge::same_package(&a, &b) => merged,
+            _ => new,
+        }
     }
 
     /// Re-parse `bytes` and check they describe a document with pages.
@@ -4539,14 +4585,9 @@ fn para_props_in(core: &mut DocumentCore, r: Range, props: &str) -> Result<(), E
                 control,
                 cell,
                 ..
-            } => core.apply_para_format_in_cell_native(
-                section,
-                parent_para,
-                control,
-                cell,
-                i,
-                props,
-            ),
+            } => {
+                core.apply_para_format_in_cell_native(section, parent_para, control, cell, i, props)
+            }
         }
         .map_err(err)?;
     }

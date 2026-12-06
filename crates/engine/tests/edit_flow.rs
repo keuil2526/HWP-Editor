@@ -2176,7 +2176,9 @@ fn formats_apply_to_every_cell_of_a_cell_block() {
         d.insert_text(at, "가나").unwrap();
     }
     // block from the top left to the bottom right cell, as a drag would make it
-    let ranges = d.cell_block_ranges(cell(&d, 0, 0), cell(&d, 1, 1).with_offset(1)).unwrap();
+    let ranges = d
+        .cell_block_ranges(cell(&d, 0, 0), cell(&d, 1, 1).with_offset(1))
+        .unwrap();
     assert_eq!(ranges.len(), 4);
     d.apply_char_format_ranges(
         &ranges,
@@ -2250,7 +2252,15 @@ fn long_selections_are_drawn_whole_and_follow_edits() {
     d.insert_text(starts[15].with_offset(10), LINE).unwrap();
     let end = d.caret_rect(at).ok();
     let _ = end;
-    let all = Range::new(START, Pos::Body { section: 0, para: 119, offset: d.para_len(starts[119]) }).unwrap();
+    let all = Range::new(
+        START,
+        Pos::Body {
+            section: 0,
+            para: 119,
+            offset: d.para_len(starts[119]),
+        },
+    )
+    .unwrap();
     assert!(d.selection_rects(all).len() > 240);
 }
 
@@ -2266,14 +2276,17 @@ fn composed_syllable_moves_the_text_but_is_not_an_edit() {
     let before = x_after(&d);
     let at = START.with_offset(1); // between 가 and 나
     let x_na = d.caret_rect(at).unwrap().x; // where 나 starts
-    // 예비 입력 'ㅎ' then '하': the text after the caret moves right by one syllable
+                                            // 예비 입력 'ㅎ' then '하': the text after the caret moves right by one syllable
     let end = d.set_preedit(at, &PreeditAt::Text, "ㅎ").unwrap();
     assert_eq!(end, START.with_offset(2));
     let end = d.set_preedit(at, &PreeditAt::Text, "하").unwrap();
     assert_eq!(d.body_text()[0], "가하나다");
     assert!(d.caret_rect(end).unwrap().x > x_na + 5.0, "나 moved right");
     assert!(d.has_preedit() && !d.edited(), "composing is not an edit");
-    assert!(d.serialize(Format::Hwp).is_err(), "never saved with composed text");
+    assert!(
+        d.serialize(Format::Hwp).is_err(),
+        "never saved with composed text"
+    );
     // cancel: the model is as before, byte for byte
     d.cancel_preedit();
     assert_eq!(d.body_text()[0], "가나다");
@@ -2292,19 +2305,289 @@ fn composed_syllable_moves_the_text_but_is_not_an_edit() {
     let mut e = open(&blank());
     let p = e.insert_text(START, &"가".repeat(30)).unwrap();
     let line_y = e.caret_rect(p).unwrap().y;
-    assert_eq!(e.caret_rect(START).unwrap().y, line_y, "30 syllables fit on one line");
-    let end = e.set_preedit(p, &PreeditAt::Text, &"나".repeat(30)).unwrap();
-    assert!(e.caret_rect(end).unwrap().y > line_y, "composed text wraps to the next line");
+    assert_eq!(
+        e.caret_rect(START).unwrap().y,
+        line_y,
+        "30 syllables fit on one line"
+    );
+    let end = e
+        .set_preedit(p, &PreeditAt::Text, &"나".repeat(30))
+        .unwrap();
+    assert!(
+        e.caret_rect(end).unwrap().y > line_y,
+        "composed text wraps to the next line"
+    );
     e.cancel_preedit();
     // in a table cell, and after an inline 수식
     let t = e.create_table(p, 1, 1).unwrap();
     let c = e.cell_at(t, 0, 0).unwrap();
     let c2 = e.insert_text(c, "셀").unwrap();
     e.set_preedit(c, &PreeditAt::Text, "ㄱ").unwrap();
-    assert_eq!(e.text_in(Range::new(c, c2.with_offset(2)).unwrap()).as_deref(), Some("ㄱ셀"));
+    assert_eq!(
+        e.text_in(Range::new(c, c2.with_offset(2)).unwrap())
+            .as_deref(),
+        Some("ㄱ셀")
+    );
     e.cancel_preedit();
     let eq = e.insert_equation(c2, "x^2").unwrap();
     e.set_preedit(eq, &PreeditAt::AfterObject, "끝").unwrap();
     e.cancel_preedit();
     assert!(!e.has_preedit());
+}
+
+#[test]
+fn hwp3_documents_open_converted_and_save_as_hwp() {
+    let p = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../vendor/rhwp/samples/hwp3-sample.hwp"
+    );
+    let orig = std::fs::read(p).expect("vendor/rhwp/samples/hwp3-sample.hwp");
+    assert_eq!(Document::legacy_kind(&orig), Some("HWP 3.0"));
+    assert_eq!(
+        Document::legacy_kind(b"\xD0\xCF\x11\xE0\xA1\xB1\x1A\xE1"),
+        None
+    );
+    let d = Document::from_bytes(&orig, Format::Hwp).unwrap();
+    // the HWP 3.0 parser keeps U+FFFC for each object in the paragraph text, the HWP 5
+    // parser does not (objects themselves survive: same controls as Hancom's conversion)
+    let text = |d: &Document| -> Vec<String> {
+        d.body_text()
+            .iter()
+            .map(|t| t.replace('\u{fffc}', ""))
+            .collect()
+    };
+    assert!(text(&d).iter().any(|t| !t.trim().is_empty()));
+    for fmt in [Format::Hwp, Format::Hwpx] {
+        let saved = d.serialize(fmt).unwrap().0;
+        Document::validate(&saved).unwrap();
+        assert_eq!(
+            text(&Document::from_bytes(&saved, fmt).unwrap()),
+            text(&d),
+            "{fmt:?}"
+        );
+    }
+}
+
+#[test]
+fn editing_keeps_master_pages_stored_after_the_body() {
+    // exam_science.hwp keeps four extension master pages after the last paragraph;
+    // two of them (ext_flags 0x4/0x5) were dropped whenever the section was edited
+    let p = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../vendor/rhwp/samples/exam_science.hwp"
+    );
+    let orig = std::fs::read(p).expect("vendor/rhwp/samples/exam_science.hwp");
+    let mut d = open(&orig);
+    let at = Pos::Body {
+        section: 0,
+        para: 1,
+        offset: 0,
+    };
+    d.insert_text(at, "가").unwrap();
+    let saved = d.serialize(Format::Hwp).unwrap().0;
+    let losses = hwpedit_engine::loss::detect_losses(&orig, &saved, Format::Hwp).unwrap();
+    assert!(losses.is_empty(), "{losses:?}");
+}
+
+#[test]
+fn editing_a_paragraph_keeps_its_shape_control_data() {
+    let p = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../vendor/rhwp/samples/143E433F503322BD33.hwp"
+    );
+    let orig = std::fs::read(p).expect("vendor/rhwp/samples/143E433F503322BD33.hwp");
+    let mut d = open(&orig);
+    let at = Pos::Body {
+        section: 0,
+        para: 1,
+        offset: 0,
+    };
+    let e = d.insert_text(at, "AB").unwrap();
+    let mid = d.serialize(Format::Hwp).unwrap().0;
+    let l1 = hwpedit_engine::loss::detect_losses(&orig, &mid, Format::Hwp).unwrap();
+    d.apply_char_format(
+        Range::new(at, e).unwrap(),
+        &CharFormat {
+            bold: Some(true),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let saved = d.serialize(Format::Hwp).unwrap().0;
+    let l2 = hwpedit_engine::loss::detect_losses(&orig, &saved, Format::Hwp).unwrap();
+    assert!(
+        l1.is_empty() && l2.is_empty(),
+        "insert {l1:?} / bold {l2:?}"
+    );
+}
+
+#[test]
+fn editing_keeps_hwp_memos() {
+    // Hancom keeps memo bodies after the last paragraph (MEMO_LIST); rhwp did not model
+    // them, so any edit of the section dropped all nine memos of this sample
+    let p = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../vendor/rhwp/samples/basic/NewYear_s_Day.hwp"
+    );
+    let orig = std::fs::read(p).expect("vendor/rhwp/samples/basic/NewYear_s_Day.hwp");
+    let mut d = open(&orig);
+    d.insert_text(
+        Pos::Body {
+            section: 0,
+            para: 0,
+            offset: 0,
+        },
+        "가",
+    )
+    .unwrap();
+    let saved = d.serialize(Format::Hwp).unwrap().0;
+    let losses = hwpedit_engine::loss::detect_losses(&orig, &saved, Format::Hwp).unwrap();
+    assert!(losses.is_empty(), "{losses:?}");
+}
+
+#[test]
+fn loss_check_reads_files_with_a_slightly_broken_fat() {
+    // tac-case-001.hwp: "Malformed FAT (sector pointed to twice)" for the strict reader,
+    // but Hancom and rhwp open it; the save-time loss check must too
+    let p = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../vendor/rhwp/samples/tac-case-001.hwp"
+    );
+    let orig = std::fs::read(p).expect("vendor/rhwp/samples/tac-case-001.hwp");
+    let inv = hwpedit_engine::loss::inventory(&orig, Format::Hwp).unwrap();
+    assert!(inv.keys().any(|k| k.starts_with("body:")), "{inv:?}");
+    let mut d = open(&orig);
+    d.insert_text(
+        Pos::Body {
+            section: 0,
+            para: 0,
+            offset: 0,
+        },
+        "가",
+    )
+    .unwrap();
+    let saved = d.serialize(Format::Hwp).unwrap().0;
+    let losses = hwpedit_engine::loss::detect_losses(&orig, &saved, Format::Hwp).unwrap();
+    assert!(losses.is_empty(), "{losses:?}");
+}
+
+#[test]
+fn formatting_typed_before_a_field_survives_saving() {
+    // 누름틀-2024.hwp: paragraph 0 starts with a click-here field; text typed at offset 0
+    // goes before the field, and its bold was lost after save + reopen
+    let p = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../vendor/rhwp/samples/누름틀-2024.hwp"
+    );
+    let orig = std::fs::read(p).expect("vendor/rhwp/samples/누름틀-2024.hwp");
+    let mut d = open(&orig);
+    let at = Pos::Body {
+        section: 0,
+        para: 0,
+        offset: 0,
+    };
+    let e = d.insert_text(at, "AB").unwrap();
+    d.apply_char_format(
+        Range::new(at, e).unwrap(),
+        &CharFormat {
+            bold: Some(true),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let back = open(&d.serialize(Format::Hwp).unwrap().0);
+    assert_eq!(back.body_text()[0], "AB11223344");
+    assert!(back.char_state(at.with_offset(1)).unwrap().bold);
+    assert!(back.char_state(at.with_offset(2)).unwrap().bold);
+    assert!(!back.char_state(at.with_offset(3)).unwrap().bold);
+}
+
+#[test]
+fn editing_hwpx_keeps_what_rhwp_does_not_write() {
+    // the first paragraph's section settings hold <hp:presentation> (slide show
+    // settings) that rhwp does not model; rewriting the whole XML dropped it
+    let p = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../vendor/rhwp/samples/3-09월_교육_통합_2022.hwpx"
+    );
+    let orig = std::fs::read(p).expect("vendor/rhwp/samples/3-09월_교육_통합_2022.hwpx");
+    let mut d = Document::from_bytes(&orig, Format::Hwpx).unwrap();
+    let at = Pos::Body {
+        section: 0,
+        para: 0,
+        offset: 0,
+    };
+    let e = d.insert_text(at, "가나").unwrap();
+    d.apply_char_format(
+        Range::new(at, e).unwrap(),
+        &CharFormat {
+            bold: Some(true),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let saved = d.serialize(Format::Hwpx).unwrap().0;
+    let losses = hwpedit_engine::loss::detect_losses(&orig, &saved, Format::Hwpx).unwrap();
+    assert!(losses.is_empty(), "{losses:?}");
+    let back = Document::from_bytes(&saved, Format::Hwpx).unwrap();
+    assert_eq!(back.body_text(), d.body_text());
+    assert!(back.char_state(at.with_offset(1)).unwrap().bold);
+    // entries the edit did not touch are the original bytes
+    let entry = |b: &[u8], n: &str| {
+        use std::io::Read;
+        let mut z = zip::ZipArchive::new(std::io::Cursor::new(b)).unwrap();
+        let mut v = Vec::new();
+        z.by_name(n).unwrap().read_to_end(&mut v).unwrap();
+        v
+    };
+    assert_eq!(
+        entry(&orig, "Contents/content.hpf"),
+        entry(&saved, "Contents/content.hpf")
+    );
+}
+
+/// Insert bold text at the start of the first paragraph, save, and return the losses.
+fn losses_after_bold_insert(sample: &str, format: Format) -> Vec<hwpedit_engine::loss::Loss> {
+    let p = format!(
+        "{}/../../vendor/rhwp/samples/{sample}",
+        env!("CARGO_MANIFEST_DIR")
+    );
+    let orig = std::fs::read(&p).unwrap_or_else(|e| panic!("{p}: {e}"));
+    let mut d = Document::from_bytes(&orig, format).unwrap();
+    let at = Pos::Body {
+        section: 0,
+        para: 0,
+        offset: 0,
+    };
+    let e = d.insert_text(at, "가나").unwrap();
+    d.apply_char_format(
+        Range::new(at, e).unwrap(),
+        &CharFormat {
+            bold: Some(true),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let saved = d.serialize(format).unwrap().0;
+    hwpedit_engine::loss::detect_losses(&orig, &saved, format).unwrap()
+}
+
+#[test]
+fn editing_keeps_ctrl_data_of_group_children_and_pictures() {
+    // a picture inside a group has its own CTRL_DATA; a picture in a text box has it
+    // twice (under CTRL_HEADER and under SHAPE_COMPONENT): both were dropped on edit
+    for s in ["hwp-multi-001.hwp", "20250130-hongbo.hwp"] {
+        let losses = losses_after_bold_insert(s, Format::Hwp);
+        assert!(losses.is_empty(), "{s}: {losses:?}");
+    }
+}
+
+#[test]
+fn editing_hwpx_keeps_shapes_and_section_headers_rhwp_regroups() {
+    // exam-kor-1p: typing splits the run holding shapes, whose <hp:shadow> rhwp drops;
+    // svg_picture_repro: a pretty-printed file whose secPr holds header/footer copies
+    for s in ["hwpx/exam-kor-1p.hwpx", "issue3460/svg_picture_repro.hwpx"] {
+        let losses = losses_after_bold_insert(s, Format::Hwpx);
+        assert!(losses.is_empty(), "{s}: {losses:?}");
+    }
 }

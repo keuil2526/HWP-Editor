@@ -36,6 +36,8 @@ pub struct Ribbon {
     /// justify, left, center, right, distribute, split (Hwp's toolbar order)
     pub align: [gtk::ToggleButton; 6],
     pub line_spacing: gtk::SpinButton,
+    /// Text shown in `line_spacing` instead of its value (fixed spacing in pt), if any.
+    pub line_spacing_label: Rc<std::cell::RefCell<Option<String>>>,
     /// 「찾을 내용」 in the menu row.
     pub find_entry: gtk::SearchEntry,
     pub table_rows: gtk::SpinButton,
@@ -1700,6 +1702,22 @@ impl Ribbon {
         }
         let line_spacing = spin(50.0, 500.0, 10.0, 0, "줄 간격 (%)");
         line_spacing.set_value(160.0);
+        // with_range makes it numeric-only, which would refuse the "15pt" text below
+        line_spacing.set_numeric(false);
+        // a numeric spin button re-formats its text from the value on every update,
+        // so a non-percent spacing ("15pt") is drawn through `output`
+        let line_spacing_label: Rc<std::cell::RefCell<Option<String>>> = Rc::default();
+        let l = line_spacing_label.clone();
+        line_spacing.connect_output(move |s| match l.borrow().as_deref() {
+            Some(t) => {
+                s.set_text(t);
+                gtk::glib::Propagation::Stop
+            }
+            None => gtk::glib::Propagation::Proceed,
+        });
+        // and that text is not a number to read back: keep the value as it is
+        let l = line_spacing_label.clone();
+        line_spacing.connect_input(move |s| l.borrow().is_some().then(|| Ok(s.value())));
         let preview = gtk::Button::builder()
             .icon_name(icons::name("doc-preview"))
             .build();
@@ -1768,6 +1786,7 @@ impl Ribbon {
             color,
             align,
             line_spacing,
+            line_spacing_label,
             find_entry,
             table_rows,
             table_cols,

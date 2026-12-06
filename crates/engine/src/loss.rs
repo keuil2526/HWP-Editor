@@ -109,32 +109,15 @@ pub fn inventory(bytes: &[u8], format: Format) -> Result<Inventory, String> {
 }
 
 fn hwp_inventory(bytes: &[u8]) -> Result<BTreeMap<String, usize>, String> {
-    let mut cfb =
-        cfb::CompoundFile::open(std::io::Cursor::new(bytes)).map_err(|e| e.to_string())?;
-    let read = |cfb: &mut cfb::CompoundFile<_>, path: &str| -> Result<Vec<u8>, String> {
-        let mut s = cfb.open_stream(path).map_err(|e| format!("{path}: {e}"))?;
-        let mut v = Vec::new();
-        s.read_to_end(&mut v).map_err(|e| e.to_string())?;
-        Ok(v)
+    let (header, streams, bin) = match hwp_streams_strict(bytes) {
+        Ok(v) => v,
+        // a slightly broken FAT that Hancom and rhwp still open: read it like rhwp does
+        Err(strict) => hwp_streams_lenient(bytes).map_err(|e| format!("{strict} / {e}"))?,
     };
-    let header = read(&mut cfb, "/FileHeader")?;
     let compressed = header.get(36).is_some_and(|f| f & 1 == 1);
-    let mut streams: Vec<String> = Vec::new();
-    let mut bin = 0;
-    for e in cfb.walk() {
-        let p = e.path().to_string_lossy().replace('\\', "/");
-        if e.is_stream() {
-            if p.starts_with("/BodyText/Section") || p == "/DocInfo" {
-                streams.push(p);
-            } else if p.starts_with("/BinData/") {
-                bin += 1;
-            }
-        }
-    }
     let mut inv = BTreeMap::new();
     inv.insert("bin:첨부 데이터 (BinData)".into(), bin);
-    for p in streams {
-        let raw = read(&mut cfb, &p)?;
+    for (p, raw) in streams {
         let data = if compressed {
             let mut out = Vec::new();
             flate2::read::DeflateDecoder::new(&raw[..])
@@ -183,11 +166,107 @@ fn hwpx_inventory(bytes: &[u8]) -> Result<BTreeMap<String, usize>, String> {
             .map_err(|e| e.to_string())?
             .read_to_end(&mut xml)
             .map_err(|e| e.to_string())?;
+        let prefixes = canonical_prefixes(&xml);
         for el in start_tags(&xml) {
+            let el = match el.split_once(':') {
+                Some((p, local)) => match prefixes.iter().find(|(from, _)| from == p) {
+                    Some((_, to)) => format!("{to}:{local}"),
+                    None => el,
+                },
+                None => el,
+            };
             *inv.entry(format!("{part}:{el}")).or_insert(0) += 1;
         }
     }
     Ok(inv)
+}
+
+/// Map each declared prefix (`xmlns:ns1="…/2011/paragraph"`) to Hancom's usual one, so a
+/// file written with other prefixes and its re-serialization compare element by element.
+fn canonical_prefixes(xml: &[u8]) -> Vec<(String, &'static str)> {
+    const KNOWN: [(&str, &str); 6] = [
+        ("http://www.hancom.co.kr/hwpml/2011/paragraph", "hp"),
+        ("http://www.hancom.co.kr/hwpml/2011/section", "hs"),
+        ("http://www.hancom.co.kr/hwpml/2011/core", "hc"),
+        ("http://www.hancom.co.kr/hwpml/2011/head", "hh"),
+        ("http://www.hancom.co.kr/hwpml/2011/app", "ha"),
+        ("http://www.hancom.co.kr/hwpml/2011/master-page", "hm"),
+    ];
+    let text = String::from_utf8_lossy(xml);
+    text.match_indices("xmlns:")
+        .filter_map(|(at, _)| {
+            let rest = &text[at + 6..];
+            let (prefix, rest) = rest.split_once('=')?;
+            let uri = rest.get(1..)?.split(['"', '\'']).next()?;
+            let to = KNOWN.iter().find(|(u, _)| *u == uri)?.1;
+            (prefix != to).then(|| (prefix.to_owned(), to))
+        })
+        .collect()
+}
+
+type HwpStreams = (Vec<u8>, Vec<(String, Vec<u8>)>, usize);
+
+fn is_record_stream(p: &str) -> bool {
+    p.starts_with("/BodyText/Section") || p == "/DocInfo"
+}
+
+/// FileHeader, the record streams (DocInfo, BodyText sections) and the BinData count.
+fn hwp_streams_strict(bytes: &[u8]) -> Result<HwpStreams, String> {
+    let mut cfb =
+        cfb::CompoundFile::open(std::io::Cursor::new(bytes)).map_err(|e| e.to_string())?;
+    let read = |cfb: &mut cfb::CompoundFile<_>, path: &str| -> Result<Vec<u8>, String> {
+        let mut s = cfb.open_stream(path).map_err(|e| format!("{path}: {e}"))?;
+        let mut v = Vec::new();
+        s.read_to_end(&mut v).map_err(|e| e.to_string())?;
+        Ok(v)
+    };
+    let header = read(&mut cfb, "/FileHeader")?;
+    let mut paths = Vec::new();
+    let mut bin = 0;
+    for e in cfb.walk() {
+        let p = e.path().to_string_lossy().replace('\\', "/");
+        if e.is_stream() {
+            if is_record_stream(&p) {
+                paths.push(p);
+            } else if p.starts_with("/BinData/") {
+                bin += 1;
+            }
+        }
+    }
+    let mut streams = Vec::new();
+    for p in paths {
+        let raw = read(&mut cfb, &p)?;
+        streams.push((p, raw));
+    }
+    Ok((header, streams, bin))
+}
+
+fn hwp_streams_lenient(bytes: &[u8]) -> Result<HwpStreams, String> {
+    let r = rhwp::parser::cfb_reader::LenientCfbReader::open(bytes).map_err(|e| e.to_string())?;
+    let header = r.read_file_header().map_err(|e| e.to_string())?;
+    let mut streams = Vec::new();
+    let mut bin = 0;
+    // entries are flat names (`Section0`, `BIN0001.bmp`), storages included
+    for (name, _, _, kind) in r.list_entries() {
+        if *kind != 2 {
+            continue;
+        }
+        let p = if name.starts_with("Section") {
+            format!("/BodyText/{name}")
+        } else {
+            format!("/{name}")
+        };
+        if is_record_stream(&p) {
+            let raw = r
+                .read_stream(&p)
+                .or_else(|_| r.read_stream(name))
+                .map_err(|e| format!("{p}: {e}"))?;
+            streams.push((p, raw));
+        } else if name.starts_with("BIN") {
+            bin += 1;
+        }
+    }
+    Ok((header, streams, bin))
 }
 
 /// Names of start tags (`<a:b ...>`), skipping end tags, comments and declarations.
@@ -280,6 +359,18 @@ mod tests {
         let x = br#"<?xml version="1.0"?><hs:sec a="1"><hp:p><hp:t>x</hp:t><hp:pic/></hp:p><!-- c --></hs:sec>"#;
         let v: Vec<String> = start_tags(x).collect();
         assert_eq!(v, ["hs:sec", "hp:p", "hp:t", "hp:pic"]);
+    }
+
+    #[test]
+    fn other_namespace_prefixes_are_not_losses() {
+        let ns = |s: &str, p: &str| {
+            format!(
+                r#"<{s}:sec xmlns:{s}="http://www.hancom.co.kr/hwpml/2011/section" xmlns:{p}="http://www.hancom.co.kr/hwpml/2011/paragraph"><{p}:p><{p}:run/></{p}:p></{s}:sec>"#
+            )
+        };
+        let a = hwpx(&ns("ns0", "ns1"), "<hh:head/>", 0);
+        let b = hwpx(&ns("hs", "hp"), "<hh:head/>", 0);
+        assert!(detect_losses(&a, &b, Format::Hwpx).unwrap().is_empty());
     }
 
     fn hwpx(section: &str, header: &str, bins: usize) -> Vec<u8> {

@@ -968,6 +968,10 @@ dependencies = [
 [[package]]
 name = "hwpedit-core"
 version = "0.9.20"
+dependencies = [
+ "flate2",
+ "zip",
+]
 
 [[package]]
 name = "hwpedit-engine"

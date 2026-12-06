@@ -1,0 +1,195 @@
+diff --git a/src/model/document.rs b/src/model/document.rs
+index a83677f..ea3b731 100644
+--- a/src/model/document.rs
++++ b/src/model/document.rs
+@@ -357,6 +357,11 @@ pub struct SectionDef {
+     /// 첫 중첩 CTRL_HEADER 전의 SectionDef 직접 자식 CTRL_DATA는
+     /// Paragraph.ctrl_data_records가 소유한다.
+     pub extra_child_records: Vec<RawRecord>,
++    /// HWP5 memo bodies stored after the last body paragraph (MEMO_LIST + LIST_HEADER +
++    /// paragraphs, each list right after its MEMO_LIST), kept verbatim. The HWP5 parser
++    /// does not model them (Hancom's memo fields are `%unk` "MEMO/..." controls), so
++    /// without this an edited section lost every memo on save.
++    pub raw_memo_tail: Vec<RawRecord>,
+     /// 바탕쪽 (extra_child_records에서 파싱, 렌더링 전용)
+     pub master_pages: Vec<MasterPage>,
+ }
+diff --git a/src/model/paragraph.rs b/src/model/paragraph.rs
+index e7526c7..d91c1be 100644
+--- a/src/model/paragraph.rs
++++ b/src/model/paragraph.rs
+@@ -584,6 +584,10 @@ pub struct TitleMark {
+ pub struct FieldRange {
+     /// text 문자열 내 시작 인덱스 (포함)
+     pub start_char_idx: usize,
++    /// HWP5: the FIELD_END marker's 8 code units as read, written back unchanged when
++    /// its field id still matches (Hancom memo ends vary in units 3-4).
++    #[serde(skip_serializing_if = "Option::is_none")]
++    pub hwp5_end_marker: Option<[u16; 8]>,
+     /// text 문자열 내 끝 인덱스 (미포함)
+     pub end_char_idx: usize,
+     /// controls[] 배열 내 인덱스 (해당 Field 컨트롤 참조)
+@@ -1684,6 +1688,7 @@ impl Paragraph {
+             if fr.start_char_idx >= split_pos {
+                 // 완전히 새 문단 쪽 → 인덱스 조정 후 이관 (control_idx는 5-2에서 리매핑)
+                 new_field_ranges.push(FieldRange {
++                    hwp5_end_marker: None,
+                     start_char_idx: fr.start_char_idx - split_pos,
+                     end_char_idx: fr.end_char_idx - split_pos,
+                     control_idx: fr.control_idx,
+@@ -1696,6 +1701,7 @@ impl Paragraph {
+             } else {
+                 // 경계에 걸친 필드: 원래 문단에서 종료
+                 kept_field_ranges.push(FieldRange {
++                    hwp5_end_marker: None,
+                     start_char_idx: fr.start_char_idx,
+                     end_char_idx: split_pos,
+                     control_idx: fr.control_idx,
+@@ -1930,6 +1936,7 @@ impl Paragraph {
+         let ctrl_offset = self.controls.len();
+         for fr in &other.field_ranges {
+             self.field_ranges.push(FieldRange {
++                hwp5_end_marker: None,
+                 start_char_idx: fr.start_char_idx + self_text_len,
+                 end_char_idx: fr.end_char_idx + self_text_len,
+                 control_idx: fr.control_idx + ctrl_offset,
+diff --git a/src/parser/body_text.rs b/src/parser/body_text.rs
+index 1234701..28175c8 100644
+--- a/src/parser/body_text.rs
++++ b/src/parser/body_text.rs
+@@ -121,6 +121,25 @@ pub fn parse_body_text_section(data: &[u8]) -> Result<Section, BodyTextError> {
+             .iter()
+             .rposition(|r| r.tag_id == tags::HWPTAG_PARA_HEADER && r.level == 0);
+         if let Some(lp) = last_para0_idx {
++            if let Some(m) = (lp + 1..all_records.len()).find(|&k| {
++                all_records[k].tag_id == tags::HWPTAG_MEMO_LIST && all_records[k].level == 1
++            }) {
++                let end = (m + 1..all_records.len())
++                    .find(|&k| {
++                        all_records[k].tag_id == tags::HWPTAG_LIST_HEADER
++                            && all_records[k].level == 1
++                            && all_records[k - 1].tag_id != tags::HWPTAG_MEMO_LIST
++                    })
++                    .unwrap_or(all_records.len());
++                section.section_def.raw_memo_tail = all_records[m..end]
++                    .iter()
++                    .map(|r| RawRecord {
++                        tag_id: r.tag_id,
++                        level: r.level,
++                        data: r.data.clone(),
++                    })
++                    .collect();
++            }
+             // 마지막 문단의 본래 자식 레코드 범위 결정 (PARA_TEXT, PARA_CHAR_SHAPE 등)
+             // LIST_HEADER(level=1)가 나타나면 그 이후는 확장 바탕쪽
+             let mut scan = lp + 1;
+@@ -533,9 +552,17 @@ fn parse_para_text(data: &[u8]) -> ParaTextParts {
+             } else if ch == 0x0004 {
+                 // FIELD_END: 인라인 컨트롤 → controls[]에 대응하지 않음
+                 if let Some((start_idx, field_ctrl_idx)) = field_stack.pop() {
++                    let mut end_marker = [0u16; 8];
++                    for (k, unit) in end_marker.iter_mut().enumerate() {
++                        let bp = pos + k * 2;
++                        if bp + 1 < data.len() {
++                            *unit = u16::from_le_bytes([data[bp], data[bp + 1]]);
++                        }
++                    }
+                     // HWP5 는 인라인 개체도 char_count 를 전진시키므로(8유닛 슬롯)
+                     // 텍스트 축 0길이가 곧 "안쪽이 비었다"를 뜻한다 — 별도 보정 불필요.
+                     field_ranges.push(FieldRange {
++                        hwp5_end_marker: Some(end_marker),
+                         start_char_idx: start_idx,
+                         end_char_idx: char_count,
+                         control_idx: field_ctrl_idx,
+diff --git a/src/parser/hwpx/section.rs b/src/parser/hwpx/section.rs
+index 8b490f6..8bf1519 100644
+--- a/src/parser/hwpx/section.rs
++++ b/src/parser/hwpx/section.rs
+@@ -976,6 +976,7 @@ fn parse_paragraph_body(
+                     // (begin 자신의 컨트롤 1개는 제외)
+                     let inner_slot_count = control_idx.saturating_sub(begin_control_idx + 1);
+                     field_ranges.push(FieldRange {
++                        hwp5_end_marker: None,
+                         start_char_idx,
+                         end_char_idx: visible_char_idx,
+                         control_idx: begin_control_idx,
+diff --git a/src/serializer/body_text.rs b/src/serializer/body_text.rs
+index d11bb85..42f265c 100644
+--- a/src/serializer/body_text.rs
++++ b/src/serializer/body_text.rs
+@@ -128,6 +128,13 @@ fn serialize_section_inner(section: &Section, version: Option<u32>) -> Vec<u8> {
+     }
+     if has_memo_tail {
+         serialize_memo_tail(section, &memo_lists, &mut records);
++    } else {
++        records.extend(section.section_def.raw_memo_tail.iter().map(|raw| Record {
++            tag_id: raw.tag_id,
++            level: raw.level,
++            size: raw.data.len() as u32,
++            data: raw.data.clone(),
++        }));
+     }
+     serialize_master_page_tail(section, &mut records);
+     // 변경추적 병합 문단 여부(UINT16)는 5.0.3.2부터 존재한다. 재귀로 생성한
+@@ -766,11 +773,15 @@ fn serialize_para_text(para: &Paragraph) -> ParaTextResult {
+     }
+ 
+     for fr in &para.field_ranges {
+-        let marker = if let Some(control) = para.controls.get(fr.control_idx) {
++        let mut marker = if let Some(control) = para.controls.get(fr.control_idx) {
+             field_end_marker(control)
+         } else {
+             FieldEndMarker::default()
+         };
++        // low unit only: Hancom's memo end writes `65 6d 25 00`, not the full `%%me`
++        marker.raw = fr
++            .hwp5_end_marker
++            .filter(|u| u[0] == 0x0004 && u[1] == marker.ctrl_id as u16);
+         let residue = guide_residue_for(para, fr);
+         if fr.end_char_idx < text_len && fr.start_char_idx == fr.end_char_idx {
+             empty_fields.entry(fr.end_char_idx).or_default().push((
+@@ -1258,6 +1269,8 @@ fn close_empty_fields(
+ struct FieldEndMarker {
+     ctrl_id: u32,
+     memo_index: u32,
++    /// the marker as read from an HWP5 file, reused while its id still matches
++    raw: Option<[u16; 8]>,
+ }
+ 
+ fn field_end_marker(ctrl: &Control) -> FieldEndMarker {
+@@ -1269,11 +1282,13 @@ fn field_end_marker(ctrl: &Control) -> FieldEndMarker {
+             FieldEndMarker {
+                 ctrl_id: tags::FIELD_MEMO,
+                 memo_index: memo_field_index(field),
++                raw: None,
+             }
+         }
+         Control::Field(field) => FieldEndMarker {
+             ctrl_id: field.ctrl_id,
+             memo_index: 0,
++            raw: None,
+         },
+         _ => FieldEndMarker::default(),
+     }
+@@ -1291,7 +1306,9 @@ fn parse_memo_index_from_command(command: &str) -> Option<u32> {
+ }
+ 
+ fn push_field_end_ctrl(code_units: &mut Vec<u16>, marker: FieldEndMarker) {
+-    if marker.ctrl_id == tags::FIELD_MEMO {
++    if let Some(raw) = marker.raw {
++        code_units.extend_from_slice(&raw);
++    } else if marker.ctrl_id == tags::FIELD_MEMO {
+         // Hancom writes MEMO field end with a distinct 8-code-unit marker:
+         //   04 00 65 6d 25 00 01 ff ff 00 01 00 00 00 04 00
+         // The sixth code unit is the memo index. Hard-coding `1` only
+@@ -1487,7 +1504,9 @@ fn control_char_code_and_id(ctrl: &Control) -> (u16, u32) {
+         // 통째로 버린다(0자·1쪽). `CTRL_CHAR_OVERLAP` 상수는 이름과 달리 'tdut'(덧말)이다.
+         Control::Ruby(_) => (0x0017, tags::CTRL_CHAR_OVERLAP),
+         Control::CharOverlap(_) => (0x0017, tags::CTRL_TCPS),
+-        Control::Field(f) => (0x0003, f.ctrl_id),
++        // Hancom memos: CTRL_HEADER `%unk`, but both text markers carry `%%me` (the
++        // field-end marker already does) — samples/basic/NewYear_s_Day.hwp
++        Control::Field(_) => (0x0003, field_end_marker(ctrl).ctrl_id),
+         Control::Equation(_) => (0x000B, tags::CTRL_EQUATION),
+         Control::Form(_) => (0x000B, tags::CTRL_FORM),
+         Control::Unknown(u) => (0x000B, u.ctrl_id),

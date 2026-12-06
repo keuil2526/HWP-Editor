@@ -56,11 +56,8 @@ pub fn preedit_family(name: &str) -> String {
             ..Default::default()
         })
         .filter(|id| {
-            db.face(*id).is_some_and(|f| {
-                f.families
-                    .iter()
-                    .any(|(n, _)| n.eq_ignore_ascii_case(name))
-            })
+            db.face(*id)
+                .is_some_and(|f| f.families.iter().any(|(n, _)| n.eq_ignore_ascii_case(name)))
         })
         .and_then(|id| {
             db.with_face_data(id, |data, index| {
@@ -417,7 +414,7 @@ pub fn rasterize_band(old: &str, new: &str, scale: f64) -> Option<Band> {
     let t = tiny_skia::Transform::from_row(scale as f32, 0.0, 0.0, scale as f32, 0.0, -py0 as f32);
     resvg::render(&tree, t, &mut pixmap.as_mut());
     let mut data = pixmap.take();
-    for px in data.chunks_exact_mut(4) {
+    for px in data.as_chunks_mut::<4>().0 {
         px.swap(0, 2);
     }
     Some(Band {
@@ -433,7 +430,7 @@ pub fn rasterize_band(old: &str, new: &str, scale: f64) -> Option<Band> {
 #[allow(dead_code)] // unused by the render_pages example, which includes this file
 pub fn rasterize_bgra(svg: &str, scale: f64) -> Result<(u32, u32, Vec<u8>), String> {
     let (w, h, mut data) = rasterize_rgba(svg, scale)?;
-    for px in data.chunks_exact_mut(4) {
+    for px in data.as_chunks_mut::<4>().0 {
         px.swap(0, 2);
     }
     Ok((w, h, data))
@@ -442,7 +439,7 @@ pub fn rasterize_bgra(svg: &str, scale: f64) -> Result<(u32, u32, Vec<u8>), Stri
 /// 보기 › 회색조: BGRA pixels to their luminance, in place. Screen only.
 #[allow(dead_code)] // unused by the examples, which include this file
 pub fn grayscale(data: &mut [u8]) {
-    for px in data.chunks_exact_mut(4) {
+    for px in data.as_chunks_mut::<4>().0 {
         // Rec. 601 weights for BGRA (0.114 B, 0.587 G, 0.299 R)
         let y = (px[0] as u32 * 29 + px[1] as u32 * 150 + px[2] as u32 * 77) >> 8;
         px[0] = y as u8;

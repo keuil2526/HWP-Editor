@@ -56,7 +56,7 @@ pub fn detect(bytes: &[u8]) -> Result<Format, DetectError> {
         return Ok(Format::Hwp);
     }
     if &bytes[..4] == ZIP_MAGIC {
-        return if zip_first_entry_is_hwpx_mimetype(bytes) {
+        return if zip_first_entry_is_hwpx_mimetype(bytes) || zip_has_hwpx_mimetype(bytes) {
             Ok(Format::Hwpx)
         } else {
             Err(DetectError::ZipNotHwpx)
@@ -84,7 +84,37 @@ fn zip_first_entry_is_hwpx_mimetype(b: &[u8]) -> bool {
     if b.len() < data + HWPX_MIMETYPE.len() || &b[30..name_end] != b"mimetype" {
         return false;
     }
-    method == 0 && b[data..].starts_with(HWPX_MIMETYPE)
+    match method {
+        0 => b[data..].starts_with(HWPX_MIMETYPE),
+        // deflated mimetype: not what Hancom writes, but other tools (and rhwp) do
+        8 => {
+            use std::io::Read;
+            let mut out = Vec::new();
+            flate2::read::DeflateDecoder::new(&b[data..])
+                .take(HWPX_MIMETYPE.len() as u64 + 1)
+                .read_to_end(&mut out)
+                .is_ok_and(|_| out == HWPX_MIMETYPE)
+        }
+        _ => false,
+    }
+}
+
+/// A `mimetype` entry that is not first: archives zipped by hand or by other tools.
+/// Hancom writes it first, but the content is HWPX all the same (rhwp reads it).
+fn zip_has_hwpx_mimetype(b: &[u8]) -> bool {
+    use std::io::Read;
+    let Ok(mut z) = zip::ZipArchive::new(std::io::Cursor::new(b)) else {
+        return false;
+    };
+    let Ok(f) = z.by_name("mimetype") else {
+        return false;
+    };
+    let mut out = Vec::new();
+    let ok = f
+        .take(HWPX_MIMETYPE.len() as u64 + 1)
+        .read_to_end(&mut out)
+        .is_ok();
+    ok && out.trim_ascii_end() == HWPX_MIMETYPE
 }
 
 #[cfg(test)]
@@ -113,6 +143,34 @@ mod tests {
     #[test]
     fn detects_hwpx_regardless_of_extension() {
         let b = zip_with_first(b"mimetype", b"application/hwp+zip");
+        assert_eq!(detect(&b), Ok(Format::Hwpx));
+    }
+
+    #[test]
+    fn detects_hwpx_with_deflated_mimetype() {
+        use std::io::Write;
+        let mut z = flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::default());
+        z.write_all(HWPX_MIMETYPE).unwrap();
+        let mut b = zip_with_first(b"mimetype", &z.finish().unwrap());
+        b[8] = 8; // method = deflate
+        assert_eq!(detect(&b), Ok(Format::Hwpx));
+        let mut z = flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::default());
+        z.write_all(b"application/zip").unwrap();
+        let mut b = zip_with_first(b"mimetype", &z.finish().unwrap());
+        b[8] = 8;
+        assert_eq!(detect(&b), Err(DetectError::ZipNotHwpx));
+    }
+
+    #[test]
+    fn detects_hwpx_whose_mimetype_is_not_first() {
+        use std::io::Write;
+        let mut z = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        let o = zip::write::SimpleFileOptions::default();
+        z.start_file("Contents/content.hpf", o).unwrap();
+        z.write_all(b"<opf/>").unwrap();
+        z.start_file("mimetype", o).unwrap();
+        z.write_all(HWPX_MIMETYPE).unwrap();
+        let b = z.finish().unwrap().into_inner();
         assert_eq!(detect(&b), Ok(Format::Hwpx));
     }
 

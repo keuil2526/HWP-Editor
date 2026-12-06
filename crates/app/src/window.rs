@@ -9,8 +9,7 @@ use gtk::{cairo, gdk, gio, glib, graphene};
 use hwpedit_core::{save, save_new, Format, OpenedFile, SaveError, SaveOptions, SaveOutcome};
 use hwpedit_engine::{
     same_table, Align, CaretRect, CharFormat, Document, Hit, LineSpacingKind, ParaFormat, Pos,
-    PreeditAt,
-    Range, Resize, SelRect,
+    PreeditAt, Range, Resize, SelRect,
 };
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -214,6 +213,8 @@ struct Loaded {
     /// `None` for a new document that has never been saved.
     file: Option<OpenedFile>,
     doc: Document,
+    /// HWP 3.0/HML file this unsaved document was converted from (never written).
+    converted_from: Option<PathBuf>,
 }
 
 #[derive(Default)]
@@ -520,6 +521,32 @@ impl Editor {
     }
 
     pub fn load(self: &Rc<Self>, path: &Path) {
+        // HWP 3.0 / HML: rhwp reads them but nothing can write them, so open the
+        // converted document as unsaved; saving asks for a new file and the original
+        // is never touched
+        if let Some(kind) = std::fs::read(path)
+            .ok()
+            .and_then(|b| Document::legacy_kind(&b).map(|k| (k, b)))
+        {
+            let (kind, bytes) = kind;
+            match Document::from_bytes(&bytes, Format::Hwp) {
+                Ok(doc) => {
+                    self.load_new_with(doc);
+                    if let Some(l) = self.state.borrow_mut().loaded.as_mut() {
+                        l.converted_from = Some(path.to_path_buf());
+                    }
+                    self.refresh_chrome();
+                    self.show_banner(&format!(
+                        "{kind} 문서를 변환해 열었습니다. 원본 형식으로는 저장할 수 없어 새 HWP/HWPX 파일로 저장합니다(원본은 바뀌지 않음)."
+                    ));
+                }
+                Err(e) => self.alert(
+                    "문서를 열 수 없습니다",
+                    &format!("{}\n\n{e}", path.display()),
+                ),
+            }
+            return;
+        }
         let result = OpenedFile::open(path)
             .map_err(|e| e.to_string())
             .and_then(|file| {
@@ -527,6 +554,7 @@ impl Editor {
                     .map(|doc| Loaded {
                         file: Some(file),
                         doc,
+                        converted_from: None,
                     })
                     .map_err(|e| e.to_string())
             });
@@ -555,7 +583,7 @@ impl Editor {
                     .and_then(|e| e.to_str())
                     .is_none_or(|e| !e.eq_ignore_ascii_case(fmt.extension()));
                 if fmt == Format::Hwpx {
-                    self.show_banner("HWPX 문서: 편집한 뒤 저장하면 엔진이 XML을 다시 씁니다(문단 ID 재번호 등). 저장할 때 원본은 백업됩니다.");
+                    self.show_banner("HWPX 문서: 편집한 뒤 저장하면 편집한 부분만 엔진이 다시 쓰고 나머지는 원본 그대로 둡니다. 저장할 때 원본은 백업됩니다.");
                 } else if ext_mismatch {
                     self.show_banner(&format!(
                         "파일 확장자와 실제 형식이 다릅니다. 실제 형식은 {}이며, 이 형식 그대로 저장합니다.",
@@ -653,30 +681,37 @@ impl Editor {
     /// Start a new, unsaved document from the blank template.
     pub fn load_new(self: &Rc<Self>) {
         match Document::new_blank() {
-            Ok(doc) => {
-                {
-                    let mut st = self.state.borrow_mut();
-                    *st = State {
-                        zoom: st.zoom,
-                        ..Default::default()
-                    };
-                    st.loaded = Some(Loaded { file: None, doc });
-                    if let Some(l) = st.loaded.as_mut() {
-                        self.view.get().apply(&mut l.doc);
-                    }
-                }
-                self.banner.set_revealed(false);
-                self.rebuild_pages();
-                self.stack.set_visible_child_name("doc");
-                self.set_caret(Some(Pos::Body {
-                    section: 0,
-                    para: 0,
-                    offset: 0,
-                }));
-                self.focus_page();
-            }
+            Ok(doc) => self.load_new_with(doc),
             Err(e) => self.alert("새 문서를 만들 수 없습니다", &e.to_string()),
         }
+    }
+
+    /// Show `doc` as an unsaved document (no file behind it).
+    fn load_new_with(self: &Rc<Self>, doc: Document) {
+        {
+            let mut st = self.state.borrow_mut();
+            *st = State {
+                zoom: st.zoom,
+                ..Default::default()
+            };
+            st.loaded = Some(Loaded {
+                file: None,
+                doc,
+                converted_from: None,
+            });
+            if let Some(l) = st.loaded.as_mut() {
+                self.view.get().apply(&mut l.doc);
+            }
+        }
+        self.banner.set_revealed(false);
+        self.rebuild_pages();
+        self.stack.set_visible_child_name("doc");
+        self.set_caret(Some(Pos::Body {
+            section: 0,
+            para: 0,
+            offset: 0,
+        }));
+        self.focus_page();
     }
 
     // ------------------------------------------------------------------ UI plumbing
@@ -755,11 +790,17 @@ impl Editor {
             self.status.set_label("");
             return;
         };
-        let name = l
-            .file
-            .as_ref()
-            .and_then(|f| f.path().file_name())
-            .map_or("새 문서".into(), |n| n.to_string_lossy().into_owned());
+        let name = match (&l.file, &l.converted_from) {
+            (Some(f), _) => f
+                .path()
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned()),
+            (None, Some(p)) => p
+                .file_name()
+                .map(|n| format!("{} (변환됨)", n.to_string_lossy())),
+            (None, None) => None,
+        }
+        .unwrap_or_else(|| "새 문서".into());
         let edited = l.doc.edited();
         let shown = if edited { format!("• {name}") } else { name };
         self.win.set_title(Some(&format!("{shown} — HWP 편집기")));
@@ -770,9 +811,11 @@ impl Editor {
             l.doc.page_count(),
             if edited { " · 수정됨" } else { "" }
         ));
-        let path = l.file.as_ref().map_or("저장하지 않은 새 문서".into(), |f| {
-            f.path().display().to_string()
-        });
+        let path = match (&l.file, &l.converted_from) {
+            (Some(f), _) => f.path().display().to_string(),
+            (None, Some(p)) => format!("저장하지 않은 변환 문서 (원본 {})", p.display()),
+            (None, None) => "저장하지 않은 새 문서".into(),
+        };
         // Hwp's status bar: 1/1쪽  1단  1칸  40글자  1/1 구역  삽입  변경 내용
         let (sections, chars) = st.counts;
         let mut parts = vec![match st.caret_rect {
@@ -1617,9 +1660,20 @@ impl Editor {
                 None => rb.align.iter().for_each(|b| b.set_active(false)),
             }
             rb.line_spacing.set_sensitive(ps.line_spacing_pct.is_some());
-            if let Some(ls) = ps.line_spacing_pct {
-                rb.line_spacing.set_value(ls);
+            // fixed/minimum/space-only spacing is not a percentage: show the real
+            // value instead of the last paragraph's percent
+            *rb.line_spacing_label.borrow_mut() = match ps.line_spacing_pct {
+                Some(_) => None,
+                None => Some(format!("{}pt", ps.line_spacing.1.round())),
+            };
+            match (ps.line_spacing_pct, rb.line_spacing_label.borrow().as_deref()) {
+                // through the text: set_value alone keeps a "15pt" label when the
+                // value itself did not change
+                (Some(ls), _) => rb.line_spacing.set_text(&format!("{}", ls.round())),
+                (None, Some(t)) => rb.line_spacing.set_text(t),
+                (None, None) => {}
             }
+            rb.line_spacing.update();
         }
         self.syncing.set(false);
     }
@@ -3815,13 +3869,28 @@ impl Editor {
 
     fn default_name(&self, ext: &str) -> (String, Option<PathBuf>) {
         let st = self.state.borrow();
-        let f = st.loaded.as_ref().and_then(|l| l.file.as_ref());
+        let f = st.loaded.as_ref().and_then(|l| {
+            l.file
+                .as_ref()
+                .map(|f| f.path())
+                .or(l.converted_from.as_deref())
+        });
         let stem = f
-            .and_then(|f| f.path().file_stem())
+            .and_then(|f| f.file_stem())
             .map_or("새 문서".into(), |s| s.to_string_lossy().into_owned());
+        // a converted HWP 3.0 file has the same .hwp name: never suggest the original
+        let converted = st
+            .loaded
+            .as_ref()
+            .is_some_and(|l| l.file.is_none() && l.converted_from.is_some());
+        let stem = if converted {
+            format!("{stem} (변환)")
+        } else {
+            stem
+        };
         (
             format!("{stem}.{ext}"),
-            f.and_then(|f| f.path().parent()).map(Path::to_path_buf),
+            f.and_then(|f| f.parent()).map(Path::to_path_buf),
         )
     }
 
@@ -3918,9 +3987,10 @@ impl Editor {
         let d = adw::AlertDialog::new(
             Some("HWPX 저장 확인"),
             Some(
-                "편집한 HWPX를 저장하면 엔진(rhwp)이 문서 XML을 다시 씁니다.\n\
-                 검증 결과 본문 내용은 유지되지만 문단 ID 재번호, 일부 기본값 속성 생략, \
-                 ZIP 항목 순서 변경이 확인되었습니다. 한컴 프로그램에서의 표시는 아직 검증되지 않았습니다.\n\n\
+                "편집한 HWPX를 저장하면 편집한 부분만 엔진(rhwp)이 다시 쓰고, \
+                 나머지 XML과 파일은 원본 그대로 둡니다. 그렇게 합친 결과를 엔진이 \
+                 같은 내용으로 읽지 못하면 엔진이 문서 전체를 다시 씁니다. \
+                 한컴 프로그램에서의 표시는 아직 검증되지 않았습니다.\n\n\
                  저장 전에 원본은 백업 폴더에 복사됩니다.",
             ),
         );

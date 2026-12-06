@@ -1,0 +1,224 @@
+Keep the CTRL_DATA of HWP5 group children and the top-level copy of picture
+CTRL_DATA when re-serializing; add the 0014/0015 fields to test initializers.
+
+diff --git a/src/doclang/adapter/inline.rs b/src/doclang/adapter/inline.rs
+index 3486d7b..1905099 100644
+--- a/src/doclang/adapter/inline.rs
++++ b/src/doclang/adapter/inline.rs
+@@ -733,6 +733,7 @@ mod tests {
+             control_idx: 0,
+             end_field_id: 0,
+             inner_slot_count: 0,
++            hwp5_end_marker: None,
+         }];
+ 
+         let di = DocInfo::default();
+@@ -768,6 +769,7 @@ mod tests {
+             control_idx: 0,
+             end_field_id: 0,
+             inner_slot_count: 0,
++            hwp5_end_marker: None,
+         }];
+ 
+         let di = DocInfo::default();
+diff --git a/src/document_core/converters/common_obj_attr_writer.rs b/src/document_core/converters/common_obj_attr_writer.rs
+index a2188ed..7c5014a 100644
+--- a/src/document_core/converters/common_obj_attr_writer.rs
++++ b/src/document_core/converters/common_obj_attr_writer.rs
+@@ -111,6 +111,8 @@ mod tests {
+             locked: false,
+             numbering_type: crate::model::shape::ObjectNumberingType::None,
+             drop_cap_style: crate::model::shape::DropCapStyle::None,
++            ctrl_data_top_level: false,
++            group_child_ctrl_data: None,
+         }
+     }
+ 
+diff --git a/src/model/shape.rs b/src/model/shape.rs
+index 931017c..43e710f 100644
+--- a/src/model/shape.rs
++++ b/src/model/shape.rs
+@@ -107,6 +107,8 @@ pub struct CommonObjAttr {
+     /// HWP5: the control's CTRL_DATA also sat directly under its CTRL_HEADER (level+1),
+     /// not only under SHAPE_COMPONENT. Hancom writes both forms; keep the one read.
+     pub ctrl_data_top_level: bool,
++    /// HWP5 group child: its own CTRL_DATA record (directly under its SHAPE_COMPONENT).
++    pub group_child_ctrl_data: Option<Vec<u8>>,
+     /// HWPX `lock`(개체 잠금) 속성 보존 (#2840, #2855, #2931).
+     ///
+     /// 파서가 이 속성을 읽지 않아 직렬화 시 항상 `lock="0"`으로 하드코딩되던 문제
+diff --git a/src/parser/body_text/tests.rs b/src/parser/body_text/tests.rs
+index 7e8c05f..144595b 100644
+--- a/src/parser/body_text/tests.rs
++++ b/src/parser/body_text/tests.rs
+@@ -1042,6 +1042,7 @@ fn field_closed_in_its_own_paragraph_is_not_left_open() {
+         control_idx: 0,
+         end_field_id: 0,
+         inner_slot_count: 0,
++        hwp5_end_marker: None,
+     });
+ 
+     let stray = Paragraph {
+@@ -1145,6 +1146,7 @@ fn parse_para_text_reference(data: &[u8]) -> ParaTextParts {
+                         control_idx: field_ctrl_idx,
+                         end_field_id: 0,
+                         inner_slot_count: ctrl_idx.saturating_sub(field_ctrl_idx + 1),
++                        hwp5_end_marker: None,
+                     });
+                 } else {
+                     // 짝 FIELD_BEGIN 이 **앞 문단**에 있는 다단락 필드의 종료 마커.
+diff --git a/src/parser/body_text.rs b/src/parser/body_text.rs
+index 28175c8..7df1621 100644
+--- a/src/parser/body_text.rs
++++ b/src/parser/body_text.rs
+@@ -362,8 +362,13 @@ pub fn parse_paragraph(records: &[Record]) -> Result<Paragraph, BodyTextError> {
+                         .find(|r| r.tag_id == tags::HWPTAG_CTRL_DATA)
+                 };
+                 let ctrl_data = ctrl_data_record.map(|r| r.data.clone());
+-                if let Control::Shape(ref mut shape) = control {
+-                    shape.common_mut().ctrl_data_top_level = ctrl_records[1..]
++                let common = match control {
++                    Control::Shape(ref mut shape) => Some(shape.common_mut()),
++                    Control::Picture(ref mut pic) => Some(&mut pic.common),
++                    _ => None,
++                };
++                if let Some(common) = common {
++                    common.ctrl_data_top_level = ctrl_records[1..]
+                         .iter()
+                         .take_while(|r| r.tag_id != tags::HWPTAG_CTRL_HEADER)
+                         .any(|r| {
+diff --git a/src/parser/control/shape.rs b/src/parser/control/shape.rs
+index 5d00569..1d98023 100644
+--- a/src/parser/control/shape.rs
++++ b/src/parser/control/shape.rs
+@@ -817,6 +817,15 @@ fn parse_container_children(child_records: &[Record], depth: u32) -> Vec<ShapeOb
+             }
+         }
+ 
++        // the child's own CTRL_DATA: direct level, before its text or grandchildren
++        let child_ctrl_data = child_slice[1..]
++            .iter()
++            .take_while(|r| {
++                r.tag_id != tags::HWPTAG_LIST_HEADER && r.tag_id != tags::HWPTAG_SHAPE_COMPONENT
++            })
++            .find(|r| r.tag_id == tags::HWPTAG_CTRL_DATA && r.level == direct_child_level)
++            .map(|r| r.data.clone());
++
+         // 중첩 Group 감지: shape_tag_id가 없고 하위 SHAPE_COMPONENT가 있으면 재귀
+         let has_nested_shapes = shape_tag_id.is_none()
+             && child_slice.len() > 1
+@@ -836,12 +845,13 @@ fn parse_container_children(child_records: &[Record], depth: u32) -> Vec<ShapeOb
+             let mut group = GroupShape::default();
+             group.shape_attr = child_drawing.shape_attr.clone();
+             group.children = parse_container_children(child_slice, depth + 1);
++            group.common.group_child_ctrl_data = child_ctrl_data;
+             children.push(ShapeObject::Group(group));
+             continue;
+         }
+ 
+         // 도형 생성
+-        let shape = match shape_tag_id {
++        let mut shape = match shape_tag_id {
+             Some(tags::HWPTAG_SHAPE_COMPONENT_LINE) => {
+                 let mut line = LineShape::default();
+                 let is_connector = child_drawing.shape_attr.ctrl_id == tags::SHAPE_CONNECTOR_ID;
+@@ -893,6 +903,7 @@ fn parse_container_children(child_records: &[Record], depth: u32) -> Vec<ShapeOb
+                 ShapeObject::Rectangle(rect)
+             }
+         };
++        shape.common_mut().group_child_ctrl_data = child_ctrl_data;
+ 
+         children.push(shape);
+     }
+diff --git a/src/serializer/body_text.rs b/src/serializer/body_text.rs
+index 42f265c..7999aff 100644
+--- a/src/serializer/body_text.rs
++++ b/src/serializer/body_text.rs
+@@ -2715,6 +2715,7 @@ mod tests {
+                 control_idx: 1,
+                 end_field_id: 0,
+                 inner_slot_count: 0,
++                hwp5_end_marker: None,
+             }],
+             ..Default::default()
+         };
+diff --git a/src/serializer/control.rs b/src/serializer/control.rs
+index 54379e1..fc91343 100644
+--- a/src/serializer/control.rs
++++ b/src/serializer/control.rs
+@@ -1202,6 +1202,15 @@ fn serialize_picture_control(
+         pic.caption.is_some(),
+     );
+     records.push(make_ctrl_record(tags::CTRL_GEN_SHAPE, level, &pic_ctrl));
++    // HWP5 copy that sat directly under CTRL_HEADER (before the caption), as read
++    if let Some(data) = ctrl_data_record.filter(|_| pic.common.ctrl_data_top_level) {
++        records.push(Record {
++            tag_id: tags::HWPTAG_CTRL_DATA,
++            level: level + 1,
++            size: data.len() as u32,
++            data: data.to_vec(),
++        });
++    }
+ 
+     // 캡션 (SHAPE_COMPONENT 앞, level+1)
+     if let Some(ref caption) = pic.caption {
+@@ -1822,6 +1831,31 @@ fn group_container_component_data(
+ 
+ /// 그룹 자식 개체 직렬화 (CTRL_HEADER 없이 SHAPE_COMPONENT + 도형별 태그)
+ fn serialize_group_child(
++    child: &ShapeObject,
++    comp_level: u16,
++    type_level: u16,
++    records: &mut Vec<Record>,
++) {
++    use crate::parser::tags;
++    let start = records.len();
++    serialize_group_child_body(child, comp_level, type_level, records);
++    // a group child's own CTRL_DATA sits right under its SHAPE_COMPONENT, as read
++    if let Some(data) = &child.common().group_child_ctrl_data {
++        if records.get(start).is_some_and(|r| r.tag_id == tags::HWPTAG_SHAPE_COMPONENT) {
++            records.insert(
++                start + 1,
++                Record {
++                    tag_id: tags::HWPTAG_CTRL_DATA,
++                    level: type_level,
++                    size: 0,
++                    data: data.clone(),
++                },
++            );
++        }
++    }
++}
++
++fn serialize_group_child_body(
+     child: &ShapeObject,
+     comp_level: u16, // SHAPE_COMPONENT level
+     type_level: u16, // 도형별 태그 level
+diff --git a/src/serializer/hwpx/section.rs b/src/serializer/hwpx/section.rs
+index 8829aec..e445214 100644
+--- a/src/serializer/hwpx/section.rs
++++ b/src/serializer/hwpx/section.rs
+@@ -5676,6 +5676,7 @@ mod tests {
+             control_idx: 0,
+             end_field_id: 100,
+             inner_slot_count: 0,
++            hwp5_end_marker: None,
+         });
+         let (doc, section) = make_doc_with_paragraph(para);
+         let mut ctx = SerializeContext::collect_from_document(&doc);
+@@ -5777,6 +5778,7 @@ mod tests {
+             control_idx: 0,
+             end_field_id: 0,
+             inner_slot_count: 0,
++            hwp5_end_marker: None,
+         });
+ 
+         let (doc, section) = make_doc_with_paragraph(para);
+@@ -6142,6 +6144,7 @@ mod tests {
+             control_idx: 0,
+             end_field_id: 1_867_945_538,
+             inner_slot_count: 0,
++            hwp5_end_marker: None,
+         }];
+         // ① 여는 짝이 **있는** 고아 — 종전 계약대로 방출하되 begin 이 먼저다.
+         para.orphan_field_ends = vec![OrphanFieldEnd {

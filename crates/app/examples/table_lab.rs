@@ -179,7 +179,12 @@ impl Lab {
             let (w, h, rgba) =
                 render::rasterize_rgba(&self.d.render_page_svg(p).unwrap(), 1.0).unwrap();
             let mut ppm = format!("P6\n{w} {h}\n255\n").into_bytes();
-            ppm.extend(rgba.chunks_exact(4).flat_map(|px| [px[0], px[1], px[2]]));
+            ppm.extend(
+                rgba.as_chunks::<4>()
+                    .0
+                    .iter()
+                    .flat_map(|px| [px[0], px[1], px[2]]),
+            );
             std::fs::write(format!("{}/{tag}-p{}.ppm", self.out, p + 1), ppm).unwrap();
         }
         println!(
