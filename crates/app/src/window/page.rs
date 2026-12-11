@@ -28,13 +28,13 @@ const SHAPES: [(&str, u8); 6] = [
     ("a,b,c", 5),
 ];
 
-fn labelled_dropdown(items: &[&str], selected: usize) -> gtk::DropDown {
+pub(super) fn labelled_dropdown(items: &[&str], selected: usize) -> gtk::DropDown {
     let d = gtk::DropDown::from_strings(items);
     d.set_selected(selected as u32);
     d
 }
 
-fn form_dialog(
+pub(super) fn form_dialog(
     title: &str,
     body: &str,
     child: &impl IsA<gtk::Widget>,
@@ -74,9 +74,7 @@ impl Editor {
     }
 
     fn caret_section(&self) -> Option<usize> {
-        match self.state.borrow().caret? {
-            Pos::Body { section, .. } | Pos::Cell { section, .. } => Some(section),
-        }
+        Some(self.state.borrow().caret?.section())
     }
 
     /// 쪽 번호 매기기: 번호 위치 and 번호 모양 for the caret's section.

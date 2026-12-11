@@ -132,9 +132,7 @@ impl Editor {
 
     fn current_page_setup(&self) -> Option<PageSetup> {
         let st = self.state.borrow();
-        let section = match st.caret? {
-            Pos::Body { section, .. } | Pos::Cell { section, .. } => section,
-        };
+        let section = st.caret?.section();
         st.loaded.as_ref()?.doc.page_setup(section)
     }
 
@@ -314,6 +312,24 @@ impl Editor {
     /// 그림 넣기: an image file at the caret, as wide as it is at 96 dpi but at most
     /// the text width.
     fn insert_picture_dialog(self: &Rc<Self>) {
+        self.pick_picture("그림 넣기", |ed, bytes, ext, px| {
+            let text_mm = ed.current_page_setup().map_or(150.0, |p| {
+                let paper = if p.landscape { p.height_mm } else { p.width_mm };
+                paper - p.margin_left_mm - p.margin_right_mm - p.margin_gutter_mm
+            });
+            let width_mm = (px.0 as f64 * 25.4 / 96.0).min(text_mm.max(10.0));
+            ed.edit(move |d, p, _| d.insert_picture(p, &bytes, &ext, px, width_mm).map(Some));
+            ed.mark_after_object();
+        });
+    }
+
+    /// Ask for a PNG/JPEG/GIF/BMP file and hand its bytes, extension and pixel size to
+    /// `then`.
+    pub(super) fn pick_picture(
+        self: &Rc<Self>,
+        title: &str,
+        then: impl FnOnce(&Rc<Editor>, Vec<u8>, String, (u32, u32)) + 'static,
+    ) {
         let filter = gtk::FileFilter::new();
         filter.set_name(Some("그림 (PNG, JPEG, GIF, BMP)"));
         for m in ["image/png", "image/jpeg", "image/gif", "image/bmp"] {
@@ -322,7 +338,7 @@ impl Editor {
         let filters = gio::ListStore::new::<gtk::FileFilter>();
         filters.append(&filter);
         let dialog = gtk::FileDialog::builder()
-            .title("그림 넣기")
+            .title(title)
             .filters(&filters)
             .modal(true)
             .build();
@@ -350,13 +366,7 @@ impl Editor {
                 .unwrap_or("png")
                 .to_ascii_lowercase();
             let ext = if ext == "jpeg" { "jpg".to_owned() } else { ext };
-            let text_mm = ed.current_page_setup().map_or(150.0, |p| {
-                let paper = if p.landscape { p.height_mm } else { p.width_mm };
-                paper - p.margin_left_mm - p.margin_right_mm - p.margin_gutter_mm
-            });
-            let width_mm = (px.0 as f64 * 25.4 / 96.0).min(text_mm.max(10.0));
-            ed.edit(move |d, p, _| d.insert_picture(p, &bytes, &ext, px, width_mm).map(Some));
-            ed.mark_after_object();
+            then(&ed, bytes, ext, px);
         });
     }
 

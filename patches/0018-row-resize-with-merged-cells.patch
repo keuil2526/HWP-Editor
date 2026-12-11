@@ -1,0 +1,49 @@
+Resize rows of tables with merged cells: a row step changes every cell that
+covers the row, so a merged cell stays the sum of its rows (not measured in Hwp).
+
+diff --git a/src/document_core/commands/table_ops.rs b/src/document_core/commands/table_ops.rs
+index d878094..4df68ec 100644
+--- a/src/document_core/commands/table_ops.rs
++++ b/src/document_core/commands/table_ops.rs
+@@ -3751,7 +3751,8 @@ impl DocumentCore {
+         const CELL_FLAG_JUST_RESIZED: u16 = 0x0100;
+ 
+         let table = self.get_table_mut(section_idx, parent_para_idx, control_idx)?;
+-        if table.cells.iter().any(|c| c.col_span > 1 || c.row_span > 1) {
++        let merged = table.cells.iter().any(|c| c.col_span > 1 || c.row_span > 1);
++        if merged && !vertical {
+             return Ok(r#"{"ok":false,"reason":"병합된 칸이 있는 표는 아직 안 쟀다"}"#.to_string());
+         }
+         let primary = if vertical { row } else { col };
+@@ -3770,14 +3771,25 @@ impl DocumentCore {
+         let mut moved = false;
+         for cell in table.cells.iter_mut() {
+             let at = if vertical { cell.row } else { cell.col };
+-            let step = if at == primary {
+-                delta
+-            } else if line_mode && at == neighbour {
+-                -delta
+-            } else {
++            // [hwpedit] 세로로 합쳐진 칸은 높이가 걸친 행 높이의 합이다(`get_row_heights`가
++            // 읽는 모형). 그래서 행 하나의 조절은 그 행에 걸친 모든 칸에 같은 델타를 준다.
++            // 경계 옮기기에서 두 행에 다 걸친 칸은 +δ−δ로 그대로다. 한글 실측 아님.
++            let covers = |r: u16| {
++                if merged {
++                    cell.row <= r && r < cell.row + cell.row_span.max(1)
++                } else {
++                    at == r
++                }
++            };
++            let step = match (covers(primary), line_mode && covers(neighbour)) {
++                (true, false) => delta,
++                (false, true) => -delta,
++                _ => 0,
++            };
++            if step == 0 {
+                 cell.set_list_header_flag_pub(CELL_FLAG_JUST_RESIZED, false);
+                 continue;
+-            };
++            }
+             moved = true;
+             cell.set_list_header_flag_pub(CELL_FLAG_JUST_RESIZED, true);
+             if vertical {

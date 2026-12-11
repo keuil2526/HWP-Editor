@@ -2,10 +2,73 @@
 //!
 //! The file keeps Hwp's own equation script, which every Hwp reads; the LaTeX is
 //! converted on the way in (`hwpedit_engine::latex`). With the caret next to an
-//! equation, or on double-clicking one, the dialog edits it, shown back as LaTeX.
+//! equation, or on double-clicking one, the dialog edits it, shown back as LaTeX:
+//! the LaTeX typed here when this user made that script (kept in a per-user file,
+//! not in the document), else LaTeX converted back from the script.
 
 use super::*;
 use hwpedit_engine::latex;
+
+/// Per-user memo of typed LaTeX, one `script<TAB>latex` line each (`\\`, `\t`, `\n`
+/// escaped); the last line for a script wins.
+fn latex_memo_path() -> std::path::PathBuf {
+    glib::user_data_dir().join("hwpedit").join("latex-memo.txt")
+}
+
+fn memo_escape(s: &str) -> String {
+    s.replace('\\', "\\\\")
+        .replace('\t', "\\t")
+        .replace('\n', "\\n")
+}
+
+fn memo_unescape(s: &str) -> String {
+    let mut out = String::new();
+    let mut it = s.chars();
+    while let Some(c) = it.next() {
+        if c != '\\' {
+            out.push(c);
+            continue;
+        }
+        match it.next() {
+            Some('t') => out.push('\t'),
+            Some('n') => out.push('\n'),
+            Some(o) => out.push(o),
+            None => out.push('\\'),
+        }
+    }
+    out
+}
+
+/// The LaTeX last typed for `script`, from the memo text.
+fn memo_lookup(memo: &str, script: &str) -> Option<String> {
+    memo.lines().rev().find_map(|l| {
+        let (s, t) = l.split_once('\t')?;
+        (memo_unescape(s) == script).then(|| memo_unescape(t))
+    })
+}
+
+fn latex_memo_get(script: &str) -> Option<String> {
+    memo_lookup(&std::fs::read_to_string(latex_memo_path()).ok()?, script)
+}
+
+/// Remember `latex` as the source of `script`. Losing it only means 수식 고치기 shows
+/// converted-back LaTeX, so a write failure is ignored.
+fn latex_memo_put(script: &str, latex: &str) {
+    use std::io::Write;
+    let path = latex_memo_path();
+    if latex_memo_get(script).as_deref() == Some(latex) {
+        return;
+    }
+    let _ = std::fs::create_dir_all(path.parent().unwrap_or(&path));
+    // shortcut: the file only grows (one line per new equation); prune when it matters
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+    {
+        let _ = writeln!(f, "{}\t{}", memo_escape(script), memo_escape(latex));
+    }
+}
 
 impl Editor {
     pub(super) fn install_equation_actions(self: &Rc<Self>) {
@@ -13,7 +76,9 @@ impl Editor {
         let weak = Rc::downgrade(self);
         a.connect_activate(move |_, _| {
             if let Some(ed) = weak.upgrade() {
-                ed.equation_dialog(None);
+                if !ed.selection_to_equation() {
+                    ed.equation_dialog(None, None);
+                }
             }
         });
         self.win.add_action(&a);
@@ -31,28 +96,78 @@ impl Editor {
             return false;
         };
         self.place(Some(at), false);
-        self.equation_dialog(Some((at, control)));
+        self.equation_dialog(Some((at, control)), None);
+        true
+    }
+
+    /// 수식 with text selected: the selection is LaTeX — replace it with the equation
+    /// straight away, or, when it does not convert cleanly, open the dialog with it so it
+    /// can be fixed. False when nothing is selected.
+    fn selection_to_equation(self: &Rc<Self>) -> bool {
+        let Some(mut r) = self.selection() else {
+            return false;
+        };
+        let text = {
+            let st = self.state.borrow();
+            let Some(l) = &st.loaded else { return false };
+            l.doc.range_text(r)
+        };
+        // spaces selected around the formula stay in the text
+        let blank = |c: &char| c.is_whitespace() && *c != '\n';
+        let lead = text.chars().take_while(blank).count();
+        let trail = text.chars().rev().take_while(blank).count();
+        if lead + trail < text.chars().count() {
+            r.start = r.start.with_offset(r.start.offset() + lead);
+            r.end = r.end.with_offset(r.end.offset() - trail);
+        }
+        let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+        if text.is_empty() {
+            return false;
+        }
+        match latex::to_hwp(&text) {
+            Ok(c) if !c.script.is_empty() && c.unknown.is_empty() => {
+                latex_memo_put(&c.script, &text);
+                let script = c.script;
+                self.edit(move |d, _, _| d.replace_range_with_equation(r, &script).map(Some));
+                self.mark_after_object();
+            }
+            _ => self.equation_dialog(None, Some((r, text))),
+        }
         true
     }
 
     /// Put in an equation at the caret, or edit `target` (its paragraph position and
-    /// control) — by default the one next to the caret.
-    fn equation_dialog(self: &Rc<Self>, target: Option<(Pos, usize)>) {
+    /// control) — by default the one next to the caret. With `replace`, the dialog starts
+    /// from that selected LaTeX and 넣기 puts the equation in its place.
+    fn equation_dialog(
+        self: &Rc<Self>,
+        target: Option<(Pos, usize)>,
+        replace: Option<(Range, String)>,
+    ) {
         let (caret, existing) = {
             let st = self.state.borrow();
             let Some(l) = &st.loaded else { return };
             match target {
                 Some((p, c)) => (p, l.doc.equation_script(p, c).map(|s| (c, s))),
-                None => {
-                    let Some(p) = st.caret else { return };
-                    (p, l.doc.equation_near(p))
-                }
+                None => match &replace {
+                    Some((r, _)) => (r.start, None),
+                    None => {
+                        let Some(p) = st.caret else { return };
+                        (p, l.doc.equation_near(p))
+                    }
+                },
             }
         };
         let initial = existing
             .as_ref()
-            .map(|(_, script)| latex::from_hwp(script).unwrap_or_else(|| script.clone()))
+            .map(|(_, script)| {
+                latex_memo_get(script)
+                    .or_else(|| latex::from_hwp(script))
+                    .unwrap_or_else(|| script.clone())
+            })
+            .or_else(|| replace.as_ref().map(|r| r.1.clone()))
             .unwrap_or_default();
+        let replace = replace.map(|r| r.0);
 
         let input = gtk::TextView::builder()
             .monospace(true)
@@ -180,6 +295,7 @@ impl Editor {
         d.set_response_appearance("ok", adw::ResponseAppearance::Suggested);
         d.set_close_response("cancel");
         let weak = Rc::downgrade(self);
+        let typed = input.buffer();
         d.connect_response(None, move |_, r| {
             let Some(ed) = weak.upgrade() else { return };
             if r != "ok" {
@@ -189,6 +305,12 @@ impl Editor {
                 ed.toast("넣을 수식이 없습니다");
                 return;
             };
+            latex_memo_put(
+                &s,
+                typed
+                    .text(&typed.start_iter(), &typed.end_iter(), false)
+                    .trim(),
+            );
             match existing.as_ref().map(|e| e.0) {
                 Some(control) => {
                     ed.edit(move |d, _, _| {
@@ -198,12 +320,33 @@ impl Editor {
                     ed.mark_after_object();
                 }
                 None => {
-                    ed.edit(move |d, p, _| d.insert_equation(p, &s).map(Some));
+                    ed.edit(move |d, p, _| {
+                        match replace {
+                            Some(r) => d.replace_range_with_equation(r, &s),
+                            None => d.insert_equation(p, &s),
+                        }
+                        .map(Some)
+                    });
                     ed.mark_after_object();
                 }
             }
         });
         d.present(Some(&self.win));
         input.grab_focus();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn latex_memo_round_trip() {
+        let (script, tex) = ("P _{loss} = I^2 R\tx", "P_{\\text{loss}} = I^2 R\n\\\\");
+        let line = format!("{}\t{}\n", memo_escape(script), memo_escape(tex));
+        let memo = format!("a\tb\n{line}{}\tnewer\n", memo_escape("a"));
+        assert_eq!(memo_lookup(&memo, script).as_deref(), Some(tex));
+        assert_eq!(memo_lookup(&memo, "a").as_deref(), Some("newer"));
+        assert_eq!(memo_lookup(&memo, "none"), None);
     }
 }

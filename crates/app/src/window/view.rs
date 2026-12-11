@@ -1,5 +1,5 @@
 //! Hwp 2022's 보기 tab options that only change the screen: 컬러/회색조, 문단 부호,
-//! 투명 선, and 확대/축소… . The file is never changed by them.
+//! 투명 선, 격자, and 확대/축소… . The file is never changed by them.
 
 use super::*;
 
@@ -11,6 +11,8 @@ pub(super) struct ViewOptions {
     pub paragraph_marks: bool,
     /// 투명 선: table borders of kind "none" drawn as faint lines.
     pub transparent_lines: bool,
+    /// 격자: a 5mm grid over the text area.
+    pub grid: bool,
 }
 
 /// 프레젠테이션's rendered page: (page, screen width, screen height) -> surface.
@@ -55,6 +57,7 @@ impl Editor {
             |o, v| o.transparent_lines = v,
         );
         toggle("view-gray", |o| o.gray, |o, v| o.gray = v);
+        toggle("view-grid", |o| o.grid, |o, v| o.grid = v);
         // 컬러 / 회색조 buttons set the 회색조 state
         for (name, gray) in [("view-color", false), ("view-grayscale", true)] {
             let a = gio::SimpleAction::new(name, None);

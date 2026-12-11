@@ -541,12 +541,32 @@ pub fn merge(orig: &[u8], base: &[u8], new: &[u8]) -> Result<Vec<u8>, String> {
     };
     let deflated = zip::CompressionMethod::Deflated;
     let err = |e: zip::result::ZipError| e.to_string();
+    let mut exported_as: Vec<String> = Vec::new();
     for (idx, name) in &order {
         let in_base = bnames.contains(name);
         let in_new = nnames.contains(name);
         let copy = if !in_new {
             // gone from the edited output: deleted by the edit, or never written by rhwp
-            !in_base
+            let found = (!in_base && !is_xml(name))
+                .then(|| renamed(&mut oz, &mut bz, &mut nz, name, &onames, &nnames))
+                .transpose()?
+                .flatten();
+            if let Some((r, _)) = &found {
+                // rhwp's copy under its own name is not written next to the original's
+                exported_as.push(r.clone());
+            }
+            match found.and_then(|(_, nb)| nb) {
+                // rhwp wrote this part under another name (ole1.ole → image1.OLE) and
+                // the edit changed it (차트 데이터): the original's name gets the new bytes
+                Some(nb) => {
+                    let method = oz.by_index_raw(*idx).map_err(err)?.compression();
+                    w.start_file(name.as_str(), opts(name, method))
+                        .map_err(err)?;
+                    w.write_all(&nb).map_err(|e| e.to_string())?;
+                    false
+                }
+                None => !in_base,
+            }
         } else if in_base {
             let (bb, nb) = (read(&mut bz, name)?, read(&mut nz, name)?);
             if bb == nb {
@@ -575,13 +595,41 @@ pub fn merge(orig: &[u8], base: &[u8], new: &[u8]) -> Result<Vec<u8>, String> {
                 .map_err(err)?;
         }
     }
-    for name in nnames.iter().filter(|n| !onames.contains(n)) {
+    for name in nnames
+        .iter()
+        .filter(|n| !onames.contains(n) && !exported_as.contains(n))
+    {
         let nb = read(&mut nz, name)?;
         w.start_file(name.as_str(), opts(name, deflated))
             .map_err(err)?;
         w.write_all(&nb).map_err(|e| e.to_string())?;
     }
     Ok(w.finish().map_err(err)?.into_inner())
+}
+
+/// (rhwp's name, edited bytes if changed).
+type Renamed = (String, Option<Vec<u8>>);
+
+/// rhwp's name for the original's binary part `name` when it exported the same bytes
+/// under a name of its own (ole1.ole → image1.OLE), with the edited bytes if the edit
+/// changed them there.
+fn renamed(
+    oz: &mut Archive,
+    bz: &mut Archive,
+    nz: &mut Archive,
+    name: &str,
+    onames: &[String],
+    nnames: &[String],
+) -> Result<Option<Renamed>, String> {
+    let ob = read(oz, name)?;
+    for r in nnames.iter().filter(|r| !onames.contains(r) && !is_xml(r)) {
+        let Ok(bb) = read(bz, r) else { continue };
+        if bb == ob {
+            let nb = read(nz, r)?;
+            return Ok(Some((r.clone(), (nb != bb).then_some(nb))));
+        }
+    }
+    Ok(None)
 }
 
 /// The same entries with the same contents, except line breaks and indentation

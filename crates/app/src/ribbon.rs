@@ -399,25 +399,64 @@ fn checks(items: &[(&str, bool)]) -> gtk::Grid {
     g
 }
 
-/// 도형˅: the shapes this version draws, each asked for its size (and text, for 글상자).
+/// 도형˅: a gallery of the shapes to draw, in groups as LibreOffice has them; picking
+/// one starts drawing it (see window/shapes.rs).
 fn shape_button() -> gtk::MenuButton {
-    let m = gtk::gio::Menu::new();
-    for (label, kind) in [
-        ("직사각형", "rectangle"),
-        ("타원", "ellipse"),
-        ("직선", "line"),
-    ] {
-        let item = gtk::gio::MenuItem::new(Some(label), None);
-        item.set_action_and_target_value(Some("win.shape"), Some(&kind.to_variant()));
-        m.append_item(&item);
+    let pop = gtk::Popover::new();
+    let col = gtk::Box::new(gtk::Orientation::Vertical, 4);
+    for (group, kinds) in hwpedit_engine::ShapeKind::GALLERY {
+        let title = gtk::Label::builder().label(*group).xalign(0.0).build();
+        title.add_css_class("caption-heading");
+        col.append(&title);
+        let grid = gtk::Grid::builder()
+            .row_spacing(2)
+            .column_spacing(2)
+            .build();
+        for (i, &kind) in kinds.iter().enumerate() {
+            let area = gtk::DrawingArea::builder()
+                .content_width(24)
+                .content_height(24)
+                .build();
+            area.set_draw_func(move |a, cr, w, h| {
+                let fg = a.color();
+                cr.set_source_rgba(
+                    fg.red() as f64,
+                    fg.green() as f64,
+                    fg.blue() as f64,
+                    fg.alpha() as f64,
+                );
+                cr.set_line_width(1.2);
+                let (w, h) = (w as f64, h as f64);
+                if kind == hwpedit_engine::ShapeKind::TextBox {
+                    cr.rectangle(3.5, 5.5, w - 7.0, h - 11.0);
+                    let _ = cr.stroke();
+                    for y in [10.5, 13.5] {
+                        cr.move_to(6.0, y);
+                        cr.line_to(w - 6.0, y);
+                    }
+                } else {
+                    crate::window::shape_path(cr, kind, 3.5, 3.5, w - 7.0, h - 7.0, true);
+                }
+                let _ = cr.stroke();
+            });
+            let b = gtk::Button::builder()
+                .child(&area)
+                .tooltip_text(kind.label())
+                .action_name("win.shape")
+                .build();
+            b.set_action_target_value(Some(&kind.id().to_variant()));
+            b.add_css_class("flat");
+            let p = pop.clone();
+            b.connect_clicked(move |_| p.popdown());
+            grid.attach(&b, (i % 7) as i32, (i / 7) as i32, 1, 1);
+        }
+        col.append(&grid);
     }
-    // 글상자: rhwp writes a new text box into HWP so that Hwp 2022 cannot open the file
-    // (HWPX opens) — offered once that is fixed
-    m.append(Some("글상자 (아직 지원하지 않음)"), Some("app.none"));
+    pop.set_child(Some(&col));
     let b = gtk::MenuButton::builder()
         .child(&big_content("shape", "도형", true))
-        .menu_model(&m)
-        .tooltip_text("도형: 글자처럼 취급해 캐럿 자리에 넣습니다")
+        .popover(&pop)
+        .tooltip_text("도형: 골라서 쪽 위에서 끌어 그립니다 (글 앞으로)")
         .build();
     b.add_css_class("big");
     b
@@ -482,6 +521,10 @@ fn tab_menu(sections: &[&[(&str, &str)]]) -> gtk::gio::Menu {
         "win.level-down" => Some("<Control>KP_Add"),
         "win.style-dialog" => Some("F6"),
         "win.equation" => Some("<Alt><Shift>e"),
+        "win.object-z::front" => Some("<Control><Shift>Home"),
+        "win.object-z::back" => Some("<Control><Shift>End"),
+        "win.object-z::forward" => Some("<Control><Shift>Page_Up"),
+        "win.object-z::backward" => Some("<Control><Shift>Page_Down"),
         _ => None,
     };
     let menu = gtk::gio::Menu::new();
@@ -788,7 +831,7 @@ impl Ribbon {
                 ("글자 바꾸기…", "win.replace"),
                 ("정렬…", NO),
             ],
-            &[("고치기…", NO)],
+            &[("고치기…", "win.object-props")],
             &[("OLE 연결…", NO), ("OLE 개체 속성…", NO)],
         ]);
         let view_menu = tab_menu(&[
@@ -797,20 +840,28 @@ impl Ribbon {
                 ("표시/숨기기", NO),
                 ("메모", NO),
                 ("한자 발음", NO),
-                ("격자", NO),
+                ("격자", "win.view-grid"),
                 ("개체 이동 안내선", NO),
                 ("회색조", "win.view-gray"),
             ],
             &[("도구 상자", NO), ("작업 창", NO), ("문서 창", NO)],
-            &[("편집 화면 나누기", NO), ("창 배열", NO), ("창 목록…", NO)],
+            &[
+                ("편집 화면 나누기", NO),
+                ("창 배열", NO),
+                ("창 목록…", "win.window-list"),
+            ],
         ]);
         let insert_menu = tab_menu(&[
-            &[("도형", NO)],
+            &[
+                ("직사각형", "win.shape::rectangle"),
+                ("타원", "win.shape::ellipse"),
+                ("직선", "win.shape::line"),
+            ],
             &[
                 ("그림…", "win.insert-picture"),
                 ("표…", "win.insert-table"),
-                ("차트", NO),
-                ("글상자", NO),
+                ("차트 데이터 편집…", "win.chart-data"),
+                ("글상자", "win.shape::textbox"),
                 ("멀티미디어", NO),
             ],
             &[("수식…", "win.equation")],
@@ -824,7 +875,7 @@ impl Ribbon {
                 ("덧말 넣기…", NO),
                 ("문서 끼워 넣기…", "win.insert-file"),
             ],
-            &[("문자표…", "win.char-map"), ("한자 입력", NO)],
+            &[("문자표…", "win.char-map"), ("한자 입력", "win.hanja")],
             &[
                 ("메모", NO),
                 ("상호 참조…", NO),
@@ -836,20 +887,32 @@ impl Ribbon {
             &[
                 ("글자 모양…", "win.char-shape"),
                 ("문단 모양…", "win.para-shape"),
+                ("탭 설정…", "win.para-tabs"),
                 ("문단 첫 글자 장식…", NO),
             ],
             &[
-                ("문단 번호 모양…", NO),
+                ("문단 번호 모양…", "win.number-shape"),
                 ("문단 번호 적용/해제", "win.list-number"),
                 ("글머리표 적용/해제", "win.list-bullet"),
             ],
-            &[("개요 번호 모양…", NO), ("개요 적용/해제", "win.outline")],
+            &[
+                ("개요 번호 모양…", "win.outline-shape"),
+                ("개요 적용/해제", "win.outline"),
+            ],
             &[
                 ("한 수준 증가", "win.level-up"),
                 ("한 수준 감소", "win.level-down"),
             ],
             &[("스타일…", "win.style-dialog"), ("스타일마당…", NO)],
-            &[("개체 속성…", NO)],
+            &[
+                ("개체 속성…", "win.object-props"),
+                ("글자 넣기", "win.shape-text"),
+                ("그림 바꾸기…", "win.picture-replace"),
+                ("맨 앞으로", "win.object-z::front"),
+                ("맨 뒤로", "win.object-z::back"),
+                ("앞으로", "win.object-z::forward"),
+                ("뒤로", "win.object-z::backward"),
+            ],
         ]);
         let page_menu = tab_menu(&[
             &[
@@ -886,7 +949,7 @@ impl Ribbon {
                 ("배포용 문서 편집…", NO),
                 ("배포용 문서 암호 변경/해제…", NO),
             ],
-            &[("개인 정보 보호", NO)],
+            &[("개인 정보 찾아서 가리기…", "win.privacy")],
             &[("문서 보안 설정…", NO)],
         ]);
         let review_menu = tab_menu(&[
@@ -908,7 +971,7 @@ impl Ribbon {
                 ("스크립트 매크로", NO),
                 ("차례/색인", NO),
                 ("참고 문헌", NO),
-                ("블록 계산", NO),
+                ("블록 계산", "win.block-calc"),
                 ("문서 찾기…", NO),
                 ("개인 정보 바꾸기", NO),
             ],
@@ -956,7 +1019,12 @@ impl Ribbon {
         fill(
             &view,
             &[
-                P("sys:view-grid", "격자", true),
+                B(
+                    "sys:view-grid",
+                    "격자",
+                    "격자: 5mm 간격, 화면에만",
+                    "win.view-grid",
+                ),
                 P("object-select", "개체 이동\n안내선", true),
                 S,
                 P("sys:accessories-dictionary", "한자\n발음 표시", true),
@@ -965,7 +1033,12 @@ impl Ribbon {
                 S,
                 P("sys:view-dual", "편집 화면\n나누기", true),
                 P("sys:window-new", "창\n배열", true),
-                P("sys:window-new", "창\n전환", true),
+                B(
+                    "sys:window-new",
+                    "창\n전환",
+                    "창 목록에서 고르기",
+                    "win.window-list",
+                ),
                 S,
                 B("zoom-out", "축소", "축소 (Ctrl+-)", "win.zoom-out"),
                 B("zoom-in", "확대", "확대 (Ctrl+=)", "win.zoom-in"),
@@ -1011,12 +1084,17 @@ impl Ribbon {
         fill(
             &insert,
             &[
-                P("chart", "차트", true),
+                B(
+                    "chart",
+                    "차트\n데이터",
+                    "문서에 있는 차트의 숫자 고치기 (새 차트 만들기는 아직 안 됨)",
+                    "win.chart-data",
+                ),
                 P("sys:insert-text", "글맵시", true),
                 B(
                     "sys:accessories-calculator",
                     "수식",
-                    "수식 (Alt+Shift+E): LaTeX로 입력",
+                    "수식 (Alt+Shift+E): LaTeX로 입력 — 글자를 고르고 누르면 그 LaTeX를 바로 수식으로",
                     "win.equation",
                 ),
                 P("sys:insert-object", "OLE\n개체", false),
@@ -1049,7 +1127,12 @@ impl Ribbon {
         );
         insert.append(&column(&[
             pending_small("sys:input-keyboard", "입력 도우미", true),
-            pending_small("sys:accessories-dictionary", "한자 입력", true),
+            small_labeled(
+                "sys:accessories-dictionary",
+                "한자 입력",
+                "캐럿 앞 낱말을 한자로 (F9)",
+                "win.hanja",
+            ),
         ]));
 
         // ---- 서식 (font, size and B/I/U/S stay in the 서식 도구 상자 right below)
@@ -1283,7 +1366,12 @@ impl Ribbon {
                 P("sys:dialog-password", "배포용 문서\n암호 변경/해제", false),
                 S,
                 P("sys:changes-prevent", "선택\n글자 보호", false),
-                P("sys:system-search", "개인 정보\n찾아서 보호", false),
+                B(
+                    "sys:system-search",
+                    "개인 정보\n찾아서 가리기",
+                    "주민등록번호·전화번호·전자 우편을 찾아 * 로 바꿈",
+                    "win.privacy",
+                ),
                 P("sys:changes-prevent", "개인 정보\n보호 해제", false),
                 P("sys:dialog-password", "개인 정보\n보호 암호 변경", false),
                 S,
@@ -1328,7 +1416,12 @@ impl Ribbon {
                 S,
                 P("sys:insert-link", "인용", true),
                 S,
-                P("sys:accessories-calculator", "블록\n계산", true),
+                B(
+                    "sys:accessories-calculator",
+                    "블록\n계산",
+                    "블록 계산: 고른 셀·글의 합계·평균·곱",
+                    "win.block-calc",
+                ),
                 S,
                 P("sys:media-playback-start", "스크립트\n매크로", true),
                 S,
@@ -1505,6 +1598,24 @@ impl Ribbon {
             "합쳐진 셀 나누기",
             "win.cell-split",
         ));
+        table.append(&big(
+            "sys:view-dual",
+            "표 나누기",
+            "캐럿이 있는 줄부터 아래를 새 표로",
+            "win.table-split",
+        ));
+        table.append(&big(
+            "sys:view-continuous",
+            "표 붙이기",
+            "바로 아래 표를 이 표 끝에 붙임 (사이에 빈 문단만 있을 때)",
+            "win.table-join",
+        ));
+        table.append(&big(
+            "sys:insert-text",
+            "캡션\n넣기",
+            "표 아래에 「표 번호」 캡션을 넣고 캐럿을 그 끝에 둠",
+            "win.table-caption",
+        ));
         table.append(&sep());
         table.append(&big(
             "col-narrow",
@@ -1535,6 +1646,31 @@ impl Ribbon {
             "너비를 같게",
             "모든 칸의 너비를 같게 (표 너비는 그대로)",
             "win.table-col-equal",
+        ));
+        table.append(&big(
+            "row-tall",
+            "높이를 같게",
+            "모든 줄의 높이를 같게 (내용이 더 큰 줄은 그대로)",
+            "win.table-row-equal",
+        ));
+        table.append(&sep());
+        table.append(&big(
+            "sys:view-sort-ascending",
+            "자동 채우기",
+            "고른 셀: 첫 셀(또는 첫 두 셀)의 값에 이어 아래로 채움 — 1·2·3, 월·화, 갑·을, 가·나 …",
+            "win.table-fill",
+        ));
+        table.append(&big(
+            "sys:format-text-bold",
+            "1,000 쉼표\n넣기",
+            "고른 셀(또는 캐럿 셀)의 숫자에 1,000 단위 구분 쉼표 넣기",
+            "win.table-comma-add",
+        ));
+        table.append(&big(
+            "sys:format-text-strikethrough",
+            "1,000 쉼표\n빼기",
+            "고른 셀(또는 캐럿 셀)의 숫자에서 쉼표 빼기",
+            "win.table-comma-remove",
         ));
         table.append(&sep());
         table.append(&big(

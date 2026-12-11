@@ -1653,7 +1653,7 @@ fn backspace_and_delete_remove_an_inline_object() {
     }
 }
 
-use hwpedit_engine::ShapeKind;
+use hwpedit_engine::{ObjectProps, PictureLook, ShapeKind, ShapeLine, ZOrder};
 
 #[test]
 fn shapes_and_text_box_survive_save() {
@@ -1693,6 +1693,469 @@ fn shapes_and_text_box_survive_save() {
     );
     d.undo(at).unwrap();
     assert_eq!(d.shapes_at(START).len(), 3);
+}
+
+#[test]
+fn objects_are_found_moved_and_resized_and_survive_save() {
+    let mut d = open(&blank());
+    let a = d.insert_text(START, "개체 ").unwrap();
+    let at = d
+        .insert_shape(a, ShapeKind::Rectangle, 30.0, 15.0, "")
+        .unwrap();
+    let at = d.insert_text_after_object(at, " 뒤").unwrap();
+    d.insert_picture(
+        at,
+        include_bytes!("../../app/examples/lab-picture.png"),
+        "png",
+        (120, 60),
+        20.0,
+    )
+    .unwrap();
+    let objs = d.objects_on_page(0);
+    assert_eq!(objs.len(), 2, "{objs:?}");
+    // the shape is inline; a new picture floats with its corner at the caret
+    let pic = objs.iter().find(|o| o.picture).unwrap();
+    assert!(objs.iter().any(|o| !o.picture && o.inline), "{objs:?}");
+    assert!(
+        !pic.inline && pic.rect.0 > 100.0 && pic.rect.1 > 100.0,
+        "{objs:?}"
+    );
+    let rect = objs.iter().find(|o| !o.picture).copied().unwrap();
+    let (x, y, w, h) = rect.rect;
+    assert!((w - 30.0 * 96.0 / 25.4).abs() < 2.0, "{w}");
+    // the point in the middle finds it; inline objects only change size
+    let hit = d.object_at_point(0, x + w / 2.0, y + h / 2.0, 3.0).unwrap();
+    assert_eq!((hit.control, hit.picture), (rect.control, false));
+    d.set_object_rect(&hit, (x + 99.0, y + 99.0, w * 2.0, h))
+        .unwrap();
+    let r = d.object_at_point(0, x + 1.0, y + 1.0, 0.0).unwrap().rect;
+    assert!(
+        (r.0 - x).abs() < 1.0 && (r.2 - 2.0 * w).abs() < 1.5,
+        "{r:?}"
+    );
+
+    // floating: moves by what was dragged, resizes from its left/top edge
+    d.set_object_inline(rect.pos, rect.control, false).unwrap();
+    let o = d
+        .objects_on_page(0)
+        .into_iter()
+        .find(|o| !o.picture)
+        .unwrap();
+    assert!(!o.inline);
+    let (x, y, w, h) = o.rect;
+    d.set_object_rect(&o, (x + 50.0, y + 30.0, w, h)).unwrap();
+    let moved = d
+        .objects_on_page(0)
+        .into_iter()
+        .find(|o| !o.picture)
+        .unwrap();
+    let m = moved.rect;
+    assert!(
+        (m.0 - x - 50.0).abs() < 1.0 && (m.1 - y - 30.0).abs() < 1.0,
+        "{m:?} from {:?}",
+        o.rect
+    );
+    d.set_object_rect(&moved, (m.0 - 10.0, m.1, m.2 + 10.0, m.3 / 2.0))
+        .unwrap();
+    let r = d
+        .objects_on_page(0)
+        .into_iter()
+        .find(|o| !o.picture)
+        .unwrap()
+        .rect;
+    assert!(
+        (r.0 - m.0 + 10.0).abs() < 1.0
+            && (r.2 - m.2 - 10.0).abs() < 1.5
+            && (r.3 - m.3 / 2.0).abs() < 1.5,
+        "{r:?} from {m:?}"
+    );
+    for (f, back) in reopen_both(&d) {
+        let b = back
+            .objects_on_page(0)
+            .into_iter()
+            .find(|o| !o.picture)
+            .unwrap();
+        assert!(
+            (b.rect.0 - r.0).abs() < 1.0 && (b.rect.1 - r.1).abs() < 1.0,
+            "{f:?} {:?} vs {r:?}",
+            b.rect
+        );
+    }
+    // one undo step per change
+    d.undo(START).unwrap();
+    let back = d
+        .objects_on_page(0)
+        .into_iter()
+        .find(|o| !o.picture)
+        .unwrap();
+    assert!((back.rect.0 - m.0).abs() < 1.0, "{:?}", back.rect);
+}
+
+#[test]
+fn shapes_drawn_by_dragging_float_where_drawn_and_survive_save() {
+    let mut d = open(&blank());
+    d.insert_text(START, "도형 그리기").unwrap();
+    let r = d
+        .draw_shape(0, ShapeKind::Rectangle, (300.0, 350.0), (200.0, 300.0))
+        .unwrap();
+    assert!(!r.inline && !r.picture);
+    let near = |a: (f64, f64, f64, f64), b: (f64, f64, f64, f64)| {
+        (a.0 - b.0).abs() < 1.0
+            && (a.1 - b.1).abs() < 1.0
+            && (a.2 - b.2).abs() < 1.5
+            && (a.3 - b.3).abs() < 1.5
+    };
+    assert!(near(r.rect, (200.0, 300.0, 100.0, 50.0)), "{:?}", r.rect);
+    let e = d
+        .draw_shape(0, ShapeKind::Ellipse, (400.0, 500.0), (450.0, 560.0))
+        .unwrap();
+    assert!(near(e.rect, (400.0, 500.0, 50.0, 60.0)), "{:?}", e.rect);
+    // a level line
+    let l = d
+        .draw_shape(0, ShapeKind::Line, (100.0, 700.0), (250.0, 700.0))
+        .unwrap();
+    assert!(l.line && (l.rect.2 - 150.0).abs() < 1.5, "{:?}", l.rect);
+    assert!(!d.has_new_text_box());
+    let t = d
+        .draw_shape(0, ShapeKind::TextBox, (500.0, 200.0), (650.0, 260.0))
+        .unwrap();
+    assert!(d.has_new_text_box());
+    assert!(near(t.rect, (500.0, 200.0, 150.0, 60.0)), "{:?}", t.rect);
+    assert_eq!(d.objects_on_page(0).len(), 4);
+    assert_eq!(d.body_text(), ["도형 그리기"]);
+    for (f, back) in reopen_both(&d) {
+        let objs = back.objects_on_page(0);
+        assert_eq!(objs.len(), 4, "{f:?}");
+        assert!(
+            objs.iter().any(|o| near(o.rect, r.rect)) && objs.iter().any(|o| near(o.rect, t.rect)),
+            "{f:?} {objs:?}"
+        );
+    }
+    d.undo(START).unwrap();
+    assert_eq!(d.objects_on_page(0).len(), 3);
+}
+
+#[test]
+fn every_gallery_shape_draws_and_survives_save() {
+    let mut d = open(&blank());
+    d.insert_text(START, "도형 모음").unwrap();
+    let kinds: Vec<ShapeKind> = ShapeKind::all().collect();
+    assert!(kinds.len() > 25);
+    for (i, &k) in kinds.iter().enumerate() {
+        assert_eq!(ShapeKind::from_id(k.id()), Some(k));
+        if let Some(p) = k.outline() {
+            assert!(p.len() >= 4 && p.first() == p.last(), "{k:?}");
+            assert!(p
+                .iter()
+                .all(|&(x, y)| (0.0..=1.0).contains(&x) && (0.0..=1.0).contains(&y)));
+            // fills its box
+            let (x1, y1) = p
+                .iter()
+                .fold((0.0f64, 0.0f64), |a, q| (a.0.max(q.0), a.1.max(q.1)));
+            assert!(x1 > 0.99 && y1 > 0.99, "{k:?}");
+        }
+        let (x, y) = (100.0 + (i % 6) as f64 * 90.0, 150.0 + (i / 6) as f64 * 90.0);
+        let o = d.draw_shape(0, k, (x, y), (x + 60.0, y + 40.0)).unwrap();
+        let h = if k == ShapeKind::Line { o.rect.3 } else { 40.0 };
+        assert!(
+            (o.rect.0 - x).abs() < 1.0
+                && (o.rect.1 - y).abs() < 1.0
+                && (o.rect.2 - 60.0).abs() < 1.5
+                && (o.rect.3 - h).abs() < 1.5,
+            "{k:?} {:?}",
+            o.rect
+        );
+    }
+    let n = kinds.len();
+    assert_eq!(d.objects_on_page(0).len(), n);
+    let paths = |d: &Document| d.render_page_svg(0).unwrap().matches("<path").count();
+    let drawn = paths(&d);
+    let polygons = kinds.iter().filter(|k| k.outline().is_some()).count();
+    assert!(drawn >= polygons, "{drawn} paths for {polygons} polygons");
+    for (f, back) in reopen_both(&d) {
+        assert_eq!(back.objects_on_page(0).len(), n, "{f:?}");
+        assert_eq!(paths(&back), drawn, "{f:?}: polygon outlines lost");
+        for (a, b) in d.objects_on_page(0).iter().zip(back.objects_on_page(0)) {
+            let r = (a.rect.0 - b.rect.0).abs().max((a.rect.1 - b.rect.1).abs());
+            let s = (a.rect.2 - b.rect.2).abs().max((a.rect.3 - b.rect.3).abs());
+            assert!(r < 1.0 && s < 1.5, "{f:?} {:?} -> {:?}", a.rect, b.rect);
+        }
+    }
+}
+
+#[test]
+fn object_properties_are_read_set_and_survive_save() {
+    let mut d = open(&blank());
+    d.insert_text(START, "개체 속성").unwrap();
+    let r = d
+        .draw_shape(0, ShapeKind::Rectangle, (200.0, 300.0), (300.0, 350.0))
+        .unwrap();
+    let p0 = d.object_props(&r).unwrap();
+    assert!(!p0.inline && p0.wrap == "InFrontOfText", "{p0:?}");
+    assert!(p0.line.is_some() && p0.fill.is_some() && p0.round_rate == Some(0));
+    assert!(p0.text_box.is_none());
+    let mut p = p0.clone();
+    p.width_mm = 50.0;
+    p.height_mm = 20.0;
+    p.size_protect = true;
+    p.wrap = "TopAndBottom".into();
+    p.horz_mm = 30.0;
+    p.vert_mm = -5.0;
+    p.margin_mm = [1.0, 2.0, 3.0, 4.0];
+    p.line = Some(ShapeLine {
+        kind: 3,
+        width_mm: 0.5,
+        color: "#ff0000".into(),
+    });
+    p.fill = Some(Some("#00ff80".into()));
+    p.round_rate = Some(20);
+    d.set_object_props(&r, &p).unwrap();
+    let near = |a: &ObjectProps, b: &ObjectProps| {
+        let close = |x: f64, y: f64| (x - y).abs() < 0.01;
+        close(a.width_mm, b.width_mm)
+            && close(a.height_mm, b.height_mm)
+            && close(a.horz_mm, b.horz_mm)
+            && close(a.vert_mm, b.vert_mm)
+            && a.margin_mm
+                .iter()
+                .zip(b.margin_mm)
+                .all(|(x, y)| close(*x, y))
+            && a.size_protect == b.size_protect
+            && a.wrap == b.wrap
+            && a.fill == b.fill
+            && a.round_rate == b.round_rate
+            && a.line.as_ref().map(|l| (l.kind, l.color.clone()))
+                == b.line.as_ref().map(|l| (l.kind, l.color.clone()))
+            && close(
+                a.line.as_ref().unwrap().width_mm,
+                b.line.as_ref().unwrap().width_mm,
+            )
+    };
+    let o = d.objects_on_page(0)[0];
+    assert!(
+        near(&d.object_props(&o).unwrap(), &p),
+        "{:?}",
+        d.object_props(&o)
+    );
+    assert!((o.rect.2 - 50.0 * 96.0 / 25.4).abs() < 1.5, "{:?}", o.rect);
+    // 채우기 없음
+    let mut none = p.clone();
+    none.fill = Some(None);
+    d.set_object_props(&o, &none).unwrap();
+    assert_eq!(d.object_props(&o).unwrap().fill, Some(None));
+    for (f, back) in reopen_both(&d) {
+        let o = back.objects_on_page(0)[0];
+        assert_eq!(back.object_props(&o).unwrap().fill, Some(None), "{f:?}");
+    }
+    d.undo(START).unwrap();
+    assert!(near(&d.object_props(&o).unwrap(), &p));
+    for (f, back) in reopen_both(&d) {
+        let o = back.objects_on_page(0)[0];
+        let q = back.object_props(&o).unwrap();
+        assert!(near(&q, &p), "{f:?} {q:?}");
+    }
+    // a 글상자's 안 여백 and 세로 정렬
+    let t = d
+        .draw_shape(0, ShapeKind::TextBox, (400.0, 500.0), (550.0, 560.0))
+        .unwrap();
+    let mut tp = d.object_props(&t).unwrap();
+    assert!(tp.text_box.is_some());
+    tp.text_box = Some(([2.0, 2.0, 1.0, 1.0], "Center".into()));
+    d.set_object_props(&t, &tp).unwrap();
+    let t = d
+        .objects_on_page(0)
+        .into_iter()
+        .find(|o| o.control == t.control && o.pos == t.pos)
+        .unwrap();
+    let got = d.object_props(&t).unwrap().text_box.unwrap();
+    assert_eq!(got.1, "Center");
+    assert!((got.0[0] - 2.0).abs() < 0.01);
+    // undo goes back to before the whole change
+    d.undo(START).unwrap();
+    assert_eq!(d.object_props(&t).unwrap().text_box.unwrap().1, "Top");
+}
+
+#[test]
+fn objects_change_order_and_shapes_take_text() {
+    let mut d = open(&blank());
+    let a = d.insert_text(START, "순서").unwrap();
+    // a picture (글 앞으로, as rhwp puts it in) under two overlapping shapes
+    d.insert_picture(
+        a,
+        include_bytes!("../../app/examples/lab-picture.png"),
+        "png",
+        (120, 60),
+        20.0,
+    )
+    .unwrap();
+    d.draw_shape(0, ShapeKind::Rectangle, (150.0, 150.0), (300.0, 250.0))
+        .unwrap();
+    d.draw_shape(0, ShapeKind::Ellipse, (200.0, 200.0), (350.0, 300.0))
+        .unwrap();
+    // objects_on_page lists bottom to top
+    let kinds = |d: &Document| -> Vec<(bool, usize)> {
+        d.objects_on_page(0)
+            .iter()
+            .map(|o| (o.picture, o.control))
+            .collect()
+    };
+    assert_eq!(kinds(&d).len(), 3);
+    // 순서 counts within a layer: put the picture in the shapes' 글 앞으로 layer
+    let pic = *d.objects_on_page(0).iter().find(|o| o.picture).unwrap();
+    let mut pp = d.object_props(&pic).unwrap();
+    pp.wrap = "InFrontOfText".into();
+    d.set_object_props(&pic, &pp).unwrap();
+    let pic = *d.objects_on_page(0).iter().find(|o| o.picture).unwrap();
+    let front = |d: &Document| *d.objects_on_page(0).last().unwrap();
+    if !front(&d).picture {
+        d.set_object_z(&pic, ZOrder::Front).unwrap();
+    }
+    assert!(front(&d).picture, "{:?}", kinds(&d));
+    assert!(d.set_object_z(&front(&d), ZOrder::Forward).is_err());
+    let undo_len = |d: &mut Document| {
+        let before = kinds(d);
+        d.undo(START).unwrap();
+        kinds(d) != before
+    };
+    // the shape now on top goes to the back
+    let top = front(&d);
+    d.set_object_z(&top, ZOrder::Back).unwrap();
+    assert!(d.objects_on_page(0)[0].picture);
+    let bottom = d.objects_on_page(0)[0];
+    d.set_object_z(&bottom, ZOrder::Forward).unwrap();
+    assert!(d.objects_on_page(0)[1].picture);
+    let order = kinds(&d);
+    for (f, back) in reopen_both(&d) {
+        assert_eq!(kinds(&back), order, "{f:?}");
+    }
+    assert!(undo_len(&mut d));
+
+    // 도형 안에 글자 넣기
+    let e = *d
+        .objects_on_page(0)
+        .iter()
+        .find(|o| !o.picture && !o.line && d.object_props(o).unwrap().round_rate.is_none())
+        .unwrap();
+    assert!(d.object_props(&e).unwrap().text_box.is_none());
+    let at = d.put_text_in_shape(&e).unwrap();
+    assert!(d.has_new_text_box());
+    assert_eq!(
+        d.object_props(&e).unwrap().text_box.map(|t| t.1),
+        Some("Center".to_string())
+    );
+    d.insert_text(at, "도형 글").unwrap();
+    // asking again goes back into the same text
+    assert_eq!(d.put_text_in_shape(&e).unwrap(), at);
+    let words = Some(vec!["도형 글".to_string()]);
+    assert_eq!(d.text_box_text(e.pos, e.control), words);
+    for (f, back) in reopen_both(&d) {
+        assert_eq!(back.text_box_text(e.pos, e.control), words, "{f:?}");
+        let e2 = back.objects_on_page(0)[e_index(&d, &e)];
+        assert!(back.object_props(&e2).unwrap().text_box.is_some(), "{f:?}");
+    }
+    let pic = *d.objects_on_page(0).iter().find(|o| o.picture).unwrap();
+    assert!(d.put_text_in_shape(&pic).is_err());
+    d.undo(START).unwrap();
+    d.undo(START).unwrap();
+    assert!(d.object_props(&e).unwrap().text_box.is_none());
+}
+
+fn e_index(d: &Document, e: &hwpedit_engine::ObjectBox) -> usize {
+    d.objects_on_page(0)
+        .iter()
+        .position(|o| o.pos == e.pos && o.control == e.control)
+        .unwrap()
+}
+
+#[test]
+fn selected_latex_becomes_an_equation() {
+    let mut d = open(&blank());
+    d.insert_text(START, r"넓이 \frac{a}{2} 끝").unwrap();
+    let at = |o| Pos::Body {
+        section: 0,
+        para: 0,
+        offset: o,
+    };
+    // what the 수식 button does with a selection: delete it, put the equation there
+    let r = Range {
+        start: at(3),
+        end: at(3 + r"\frac{a}{2}".chars().count()),
+    };
+    let tex = d.range_text(r);
+    let script = latex::to_hwp(&tex).unwrap().script;
+    let eq = d.replace_range_with_equation(r, &script).unwrap();
+    assert_eq!(d.equation_near(eq).map(|e| e.1), Some(script.clone()));
+    assert!(!d.all_text().contains("frac"), "{:?}", d.all_text());
+    // one undo step brings the LaTeX text back
+    let after = d.body_text();
+    d.undo(START).unwrap();
+    assert_eq!(d.body_text(), [r"넓이 \frac{a}{2} 끝"]);
+    d.redo(START).unwrap();
+    assert_eq!(d.body_text(), after);
+    for (f, back) in reopen_both(&d) {
+        assert_eq!(
+            back.equation_near(eq).map(|e| e.1),
+            Some(script.clone()),
+            "{f:?}"
+        );
+    }
+}
+
+#[test]
+fn pictures_get_effects_flips_and_a_new_image() {
+    let mut d = open(&blank());
+    let a = d.insert_text(START, "그림 ").unwrap();
+    d.insert_picture(
+        a,
+        include_bytes!("../../app/examples/lab-picture.png"),
+        "png",
+        (120, 60),
+        30.0,
+    )
+    .unwrap();
+    let o = d.objects_on_page(0)[0];
+    let p0 = d.object_props(&o).unwrap();
+    let look = p0.picture.clone().unwrap();
+    assert_eq!(look.effect, "RealPic");
+    assert!(p0.line.is_none() && p0.fill.is_none());
+    let mut p = p0.clone();
+    p.picture = Some(PictureLook {
+        effect: "GrayScale".into(),
+        brightness: 70,
+        contrast: -50,
+        horz_flip: true,
+        vert_flip: false,
+    });
+    d.set_object_props(&o, &p).unwrap();
+    let o = d.objects_on_page(0)[0];
+    assert_eq!(d.object_props(&o).unwrap().picture, p.picture);
+    for (f, back) in reopen_both(&d) {
+        let o = back.objects_on_page(0)[0];
+        assert_eq!(back.object_props(&o).unwrap().picture, p.picture, "{f:?}");
+    }
+    // 그림 바꾸기: same frame, new image
+    let svg_before = d.render_page_svg(0).unwrap();
+    let before = d.objects_on_page(0)[0];
+    d.replace_picture(
+        &before,
+        include_bytes!("replace-picture.png"),
+        "png",
+        (40, 80),
+    )
+    .unwrap();
+    let after = d.objects_on_page(0)[0];
+    assert_eq!(after.rect, before.rect);
+    let q = d.object_props(&after).unwrap();
+    assert_eq!(q.picture, p.picture);
+    assert!((q.width_mm - p.width_mm).abs() < 0.01 && (q.height_mm - p.height_mm).abs() < 0.01);
+    let svg_after = d.render_page_svg(0).unwrap();
+    assert_ne!(svg_before, svg_after, "image unchanged");
+    for (f, back) in reopen_both(&d) {
+        let o = back.objects_on_page(0)[0];
+        assert_eq!(o.rect, after.rect, "{f:?}");
+    }
+    d.undo(START).unwrap();
+    assert_eq!(d.render_page_svg(0).unwrap(), svg_before);
 }
 
 #[test]
@@ -2590,4 +3053,720 @@ fn editing_hwpx_keeps_shapes_and_section_headers_rhwp_regroups() {
         let losses = losses_after_bold_insert(s, Format::Hwpx);
         assert!(losses.is_empty(), "{s}: {losses:?}");
     }
+}
+
+#[test]
+fn replace_many_is_one_undo_step_and_range_text_spans_paragraphs() {
+    let mut d = Document::new_blank().unwrap();
+    let p0 = Pos::Body {
+        section: 0,
+        para: 0,
+        offset: 0,
+    };
+    let end = d.insert_text(p0, "전화 010-1234-5678").unwrap();
+    let p1 = d.split_paragraph(end).unwrap();
+    d.insert_text(p1, "메일 a@b.kr, 010-1234-5678").unwrap();
+    let all = Range {
+        start: p0,
+        end: p1.with_offset(d.para_len(p1)),
+    };
+    assert_eq!(
+        d.range_text(all),
+        "전화 010-1234-5678\n메일 a@b.kr, 010-1234-5678"
+    );
+    let n = d
+        .replace_many(&[
+            ("010-1234-5678".into(), "010-****-5678".into()),
+            ("a@b.kr".into(), "*@b.kr".into()),
+        ])
+        .unwrap();
+    assert_eq!(n, 3);
+    assert_eq!(
+        d.all_text(),
+        "전화 010-****-5678\n메일 *@b.kr, 010-****-5678\n"
+    );
+    d.undo(p0).unwrap();
+    assert!(d.all_text().contains("a@b.kr, 010-1234-5678"));
+    assert!(d.all_text().starts_with("전화 010-1234-5678"));
+}
+
+#[test]
+fn split_table_makes_two_tables_that_survive_save() {
+    for fmt in [Format::Hwp, Format::Hwpx] {
+        let mut d = open(&blank());
+        let first = d.create_table(START, 3, 2).unwrap();
+        let row1 = d.cell_at(first, 1, 0).unwrap();
+        let back = d.split_table(row1).unwrap();
+        let info = d.cell_info(back).unwrap();
+        assert_eq!((info.rows, info.cols), (2, 2));
+        assert_eq!(d.cell_info(first).unwrap().rows, 1);
+        // the first row refuses, as in Hwp
+        assert!(d.split_table(first).is_err());
+        let again = Document::from_bytes(&d.serialize(fmt).unwrap().0, fmt).unwrap();
+        assert_eq!(again.cell_info(back).unwrap().rows, 2);
+        d.undo(back).unwrap();
+        assert_eq!(d.cell_info(first).unwrap().rows, 3);
+    }
+}
+
+#[test]
+fn chart_values_change_and_survive_save() {
+    let dir = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../vendor/rhwp/samples/chart/세로막대형"
+    );
+    let mut checked = 0;
+    for name in ["3차원묶은세로막대형.hwp", "3차원묶은세로막대형.hwpx"] {
+        let bytes = std::fs::read(format!("{dir}/{name}")).unwrap();
+        let fmt = detect(&bytes).unwrap();
+        let mut d = open(&bytes);
+        let Some(c) = d.charts().into_iter().find(|c| c.ok) else {
+            continue;
+        };
+        let mut values: Vec<Vec<String>> = c.series.iter().map(|s| s.1.clone()).collect();
+        values[0][0] = "42".into();
+        d.set_chart_values(c.index, &values).unwrap();
+        assert_eq!(d.charts()[c.index].series[0].1[0], "42");
+        let saved = d.serialize(fmt).unwrap().0;
+        let losses = hwpedit_engine::loss::detect_losses(&bytes, &saved, fmt).unwrap();
+        assert!(losses.is_empty(), "{name}: {losses:?}");
+        let again = Document::from_bytes(&saved, fmt).unwrap();
+        assert_eq!(again.charts()[c.index].series[0].1[0], "42", "{name}");
+        d.undo(START).unwrap();
+        assert_eq!(d.charts()[c.index].series[0].1, c.series[0].1);
+        checked += 1;
+    }
+    assert_eq!(checked, 2);
+}
+
+#[test]
+fn row_height_changes_in_a_table_with_merged_cells() {
+    for fmt in [Format::Hwp, Format::Hwpx] {
+        let mut d = open(&blank());
+        let c = d.create_table(START, 3, 2).unwrap();
+        // (0,0)+(1,0) merged vertically; (0,1) and (1,1) stay
+        let below = d.cell_at(c, 1, 0).unwrap();
+        let m = d.merge_cells(c, below).unwrap();
+        let page = d.caret_rect(m).unwrap().page;
+        let boxes = |d: &Document| d.cell_boxes(m, page);
+        let get = |b: &[hwpedit_engine::CellBox], r: u16, col: u16| {
+            b.iter()
+                .find(|b| b.row == r && b.col == col)
+                .map(|b| (b.y, b.h))
+                .unwrap()
+        };
+        let b0 = boxes(&d);
+        let (r1, r0h) = (get(&b0, 0, 1), get(&b0, 0, 1).1);
+        // taller row 0, caret in the right-hand cell of row 0
+        let right = d.cell_at(m, 0, 1).unwrap();
+        d.resize_table(right, true, 5, Resize::Table).unwrap();
+        let b1 = boxes(&d);
+        let (row0, row1, merged, row2) = (
+            get(&b1, 0, 1),
+            get(&b1, 1, 1),
+            get(&b1, 0, 0),
+            get(&b1, 2, 0),
+        );
+        assert!(row0.1 > r0h + 3.0, "{r0h} -> {}", row0.1);
+        // the merged cell still spans rows 0 and 1, and row 2 starts below both
+        assert!(
+            (merged.1 - (row0.1 + row1.1)).abs() < 1.5,
+            "{merged:?} {row0:?} {row1:?}"
+        );
+        assert!(
+            (row2.0 - (row1.0 + row1.1)).abs() < 1.5,
+            "{row2:?} {row1:?}"
+        );
+        assert_eq!(r1.0, row0.0);
+        // the merged cell itself can make its last row taller
+        d.resize_table(m, true, 5, Resize::Table).unwrap();
+        let b2 = boxes(&d);
+        assert!(
+            get(&b2, 1, 1).1 > row1.1 + 2.0,
+            "{:?} {:?}",
+            d.cell_info(m),
+            b2
+        );
+        let again = Document::from_bytes(&d.serialize(fmt).unwrap().0, fmt).unwrap();
+        let b3 = again.cell_boxes(m, page);
+        assert!((get(&b3, 0, 0).1 - get(&b2, 0, 0).1).abs() < 1.5, "{fmt:?}");
+    }
+}
+
+#[test]
+fn join_next_table_and_set_texts_and_equal_rows_with_merged_cells() {
+    for fmt in [Format::Hwp, Format::Hwpx] {
+        let mut d = open(&blank());
+        let first = d.create_table(START, 4, 2).unwrap();
+        let back = d.split_table(d.cell_at(first, 2, 0).unwrap()).unwrap();
+        assert_eq!(d.cell_info(back).unwrap().rows, 2);
+        let p = d.join_next_table(first).unwrap();
+        assert_eq!(d.cell_info(p).unwrap().rows, 4);
+        // the last table: nothing to join
+        assert!(d.join_next_table(p).is_err());
+
+        let cells: Vec<Range> = (0..4)
+            .map(|r| d.container_range(d.cell_at(p, r, 0).unwrap()))
+            .collect();
+        let edits: Vec<(Range, String)> = cells
+            .iter()
+            .enumerate()
+            .map(|(i, r)| (*r, format!("{}", (i + 1) * 1000)))
+            .collect();
+        d.set_texts(&edits).unwrap();
+        let text =
+            |d: &Document, r: u16| d.range_text(d.container_range(d.cell_at(p, r, 0).unwrap()));
+        assert_eq!(text(&d, 3), "4000");
+
+        // 셀 높이를 같게 with a merged pair in the second column
+        let m = d
+            .merge_cells(d.cell_at(p, 0, 1).unwrap(), d.cell_at(p, 1, 1).unwrap())
+            .unwrap();
+        d.resize_table(d.cell_at(p, 3, 0).unwrap(), true, 6, Resize::Table)
+            .unwrap();
+        let q = d.equalize_rows(m).unwrap();
+        let page = d.caret_rect(q).unwrap().page;
+        let hs: Vec<f64> = (0..4)
+            .map(|r| {
+                d.cell_boxes(q, page)
+                    .iter()
+                    .find(|b| b.row == r && b.col == 0)
+                    .unwrap()
+                    .h
+            })
+            .collect();
+        assert!(hs.iter().all(|h| (h - hs[0]).abs() < 3.0), "{hs:?}");
+
+        let again = Document::from_bytes(&d.serialize(fmt).unwrap().0, fmt).unwrap();
+        assert_eq!(again.cell_info(q).unwrap().rows, 4);
+        assert_eq!(text(&again, 0), "1000");
+        // one undo step each: back to before 같게, before the merge, before the texts
+        d.undo(q).unwrap();
+        d.undo(q).unwrap();
+        d.undo(q).unwrap();
+        d.undo(q).unwrap();
+        assert_eq!(text(&d, 3), "");
+    }
+}
+
+#[test]
+fn one_row_step_shows_on_a_new_table() {
+    let mut d = open(&blank());
+    let c = d.create_table(START, 2, 2).unwrap();
+    let page = d.caret_rect(c).unwrap().page;
+    let h = |d: &Document| d.cell_boxes(c, page).iter().find(|b| b.row == 0).unwrap().h;
+    let h0 = h(&d);
+    d.resize_table(c, true, 1, Resize::Table).unwrap();
+    let h1 = h(&d);
+    // one step is 283 HWPUNIT (3.8 px); the stored height is rounded up to whole steps
+    assert!(h1 > h0 + 3.0 && h1 < h0 + 7.6, "{h0} -> {h1}");
+}
+
+fn sample(name: &str) -> Vec<u8> {
+    let p = format!(
+        "{}/../../vendor/rhwp/samples/{name}",
+        env!("CARGO_MANIFEST_DIR")
+    );
+    std::fs::read(&p).unwrap_or_else(|e| panic!("{p}: {e}"))
+}
+
+/// First editable position on page 0 for which `want` holds, scanning a grid.
+fn find_hit(d: &Document, want: impl Fn(&Pos) -> bool) -> Pos {
+    for y in (0..1100).step_by(8) {
+        for x in (0..800).step_by(8) {
+            if let Ok(Hit::Editable(p)) = d.hit_test(0, x as f64, y as f64) {
+                if want(&p) {
+                    return p;
+                }
+            }
+        }
+    }
+    panic!("no matching position on page 0");
+}
+
+/// Type, Enter, Backspace, Delete and bold/center inside `p`'s container, then save in
+/// both formats and read the text back.
+fn edit_inside(bytes: &[u8], want: impl Fn(&Pos) -> bool + Copy) {
+    for fmt in [Format::Hwp, Format::Hwpx] {
+        let mut d = open(bytes);
+        let p = find_hit(&d, want).with_offset(0);
+        let before = d.range_text(d.container_range(p));
+        let a = d.insert_text(p, "AB").unwrap();
+        assert_eq!(a.offset(), 2);
+        let n = d.para_count(p);
+        let q = d.split_paragraph(a).unwrap();
+        assert_eq!(q.para(), p.para() + 1);
+        assert_eq!(d.para_count(p), n + 1);
+        assert_eq!(d.merge_with_previous(q).unwrap(), Some(a));
+        d.delete_text(p.with_offset(1), 1).unwrap(); // "A" stays
+        let r = Range::new(p, p.with_offset(1)).unwrap();
+        d.apply_char_format(
+            r,
+            &CharFormat {
+                bold: Some(true),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(d.char_state(p.with_offset(1)).unwrap().bold);
+        d.set_align(r, Align::Center).unwrap();
+        assert_eq!(d.align_at(p), Some(Align::Center));
+        assert!(!d.selection_rects(r).is_empty());
+        d.caret_rect(p.with_offset(1)).unwrap();
+        let text = d.range_text(d.container_range(p));
+        assert_eq!(text, format!("A{before}"));
+
+        let bytes = d.serialize(fmt).unwrap().0;
+        Document::validate(&bytes).unwrap();
+        let back = Document::from_bytes(&bytes, fmt).unwrap();
+        assert_eq!(back.range_text(back.container_range(p)), text, "{fmt:?}");
+        assert!(back.char_state(p.with_offset(1)).unwrap().bold, "{fmt:?}");
+    }
+}
+
+#[test]
+fn text_box_text_is_editable_and_survives_save() {
+    edit_inside(&sample("textbox-under-image.hwp"), |p| {
+        matches!(p, Pos::Cell { cell: 0, .. })
+    });
+}
+
+#[test]
+fn nested_table_cell_is_editable_and_survives_save() {
+    edit_inside(&sample("nested_tac_table_wrap.hwp"), |p| {
+        matches!(p, Pos::Nested { .. })
+    });
+}
+
+#[test]
+fn table_in_text_box_is_editable_and_survives_save() {
+    edit_inside(&sample("table-in-tbox.hwp"), |p| {
+        matches!(p, Pos::Nested { .. })
+    });
+}
+
+#[test]
+fn table_treated_as_char_splits_across_pages_once_turned_off() {
+    let mut d = open(&blank());
+    let cell = d.create_table(START, 2, 2).unwrap();
+    let mut tp = d.table_props(cell).unwrap();
+    tp.treat_as_char = true;
+    d.set_table_props(cell, &tp).unwrap();
+    let mut q = cell;
+    for i in 0..80 {
+        q = d.insert_text(q, &format!("{i}번째 줄")).unwrap();
+        q = d.split_paragraph(q).unwrap();
+    }
+    // the edits turned 글자처럼 취급 off (see the next test); 표 속성 can turn it back on
+    assert!(!d.table_props(cell).unwrap().treat_as_char);
+    assert!(d.page_count() > 1, "the table goes on over the next page");
+    tp.treat_as_char = true;
+    d.set_table_props(cell, &tp).unwrap();
+    assert!(d.table_props(cell).unwrap().treat_as_char);
+    assert_eq!(d.page_count(), 1, "글자처럼 취급 표 is placed whole");
+    tp.treat_as_char = false;
+    d.set_table_props(cell, &tp).unwrap();
+    for fmt in [Format::Hwp, Format::Hwpx] {
+        let bytes = d.serialize(fmt).unwrap().0;
+        let back = Document::from_bytes(&bytes, fmt).unwrap();
+        assert!(!back.table_props(cell).unwrap().treat_as_char, "{fmt:?}");
+        assert_eq!(back.page_count(), d.page_count(), "{fmt:?}");
+    }
+}
+
+#[test]
+fn table_treated_as_char_turns_off_when_it_outgrows_the_page() {
+    let mut d = open(&blank());
+    let cell = d.create_table(START, 2, 2).unwrap();
+    let mut tp = d.table_props(cell).unwrap();
+    tp.treat_as_char = true;
+    d.set_table_props(cell, &tp).unwrap();
+    let mut q = cell;
+    let mut turned_at = None;
+    for i in 0..80 {
+        q = d.insert_text(q, &format!("{i}번째 줄")).unwrap();
+        q = d.split_paragraph(q).unwrap();
+        if d.take_unpinned_table() {
+            turned_at.get_or_insert(i);
+        }
+    }
+    assert!(
+        turned_at.is_some(),
+        "글자처럼 취급 turned off once the table outgrew the page"
+    );
+    assert!(!d.table_props(cell).unwrap().treat_as_char);
+    assert!(d.page_count() > 1);
+    // undo of the edit that crossed the page puts 글자처럼 취급 back with it
+    let mut d2 = open(&blank());
+    let cell = d2.create_table(START, 2, 2).unwrap();
+    let mut tp = d2.table_props(cell).unwrap();
+    tp.treat_as_char = true;
+    d2.set_table_props(cell, &tp).unwrap();
+    let mut q = cell;
+    loop {
+        q = d2.insert_text(q, "줄").unwrap();
+        q = d2.split_paragraph(q).unwrap();
+        if d2.take_unpinned_table() {
+            break;
+        }
+    }
+    d2.undo(q).unwrap();
+    assert!(d2.table_props(cell).unwrap().treat_as_char);
+}
+
+#[test]
+fn table_treated_as_char_already_taller_than_the_page_turns_off_on_open() {
+    // a long table, then 글자처럼 취급 turned on in 표 속성: it stays whole on one page
+    let mut d = open(&blank());
+    let cell = d.create_table(START, 2, 2).unwrap();
+    let mut q = cell;
+    for i in 0..80 {
+        q = d.insert_text(q, &format!("{i}번째 줄")).unwrap();
+        q = d.split_paragraph(q).unwrap();
+    }
+    let mut tp = d.table_props(cell).unwrap();
+    tp.treat_as_char = true;
+    d.set_table_props(cell, &tp).unwrap();
+    let bytes = d.serialize(Format::Hwp).unwrap().0;
+    let mut d = Document::from_bytes(&bytes, Format::Hwp).unwrap();
+    assert!(d.table_props(cell).unwrap().treat_as_char);
+    assert_eq!(d.page_count(), 1, "the table runs off its one page");
+    assert_eq!(d.unpin_tables_taller_than_page(), 1);
+    assert!(!d.table_props(cell).unwrap().treat_as_char);
+    assert!(d.page_count() > 1);
+    assert_eq!(d.unpin_tables_taller_than_page(), 0);
+    d.undo(START).unwrap();
+    assert!(d.table_props(cell).unwrap().treat_as_char);
+    // a table that fits is left alone
+    let mut d = open(&blank());
+    let cell = d.create_table(START, 2, 2).unwrap();
+    let mut tp = d.table_props(cell).unwrap();
+    tp.treat_as_char = true;
+    d.set_table_props(cell, &tp).unwrap();
+    assert_eq!(d.unpin_tables_taller_than_page(), 0);
+}
+
+#[test]
+fn find_and_replace_reach_text_boxes_and_nested_tables() {
+    for name in [
+        "table-in-tbox.hwp",
+        "nested_tac_table_wrap.hwp",
+        "textbox-under-image.hwp",
+    ] {
+        let mut d = open(&sample(name));
+        let want: fn(&Pos) -> bool = if name.starts_with("textbox") {
+            |p| matches!(p, Pos::Cell { cell: 0, .. })
+        } else {
+            |p| matches!(p, Pos::Nested { .. })
+        };
+        let p = find_hit(&d, want).with_offset(0);
+        d.insert_text(p, "QQZ").unwrap();
+        let hits = d.find_all("QQZ", true);
+        assert_eq!(hits.len(), 1, "{name}: {hits:?}");
+        assert_eq!(hits[0].start, p, "{name}");
+        assert_eq!(d.replace_all("QQZ", "찾음", true).unwrap(), 1, "{name}");
+        assert!(
+            d.range_text(d.container_range(p)).starts_with("찾음"),
+            "{name}"
+        );
+        assert!(d.find_all("QQZ", true).is_empty(), "{name}");
+    }
+}
+
+#[test]
+fn table_caption_insert_type_save_and_remove() {
+    use hwpedit_engine::CAPTION_CELL;
+    for fmt in [Format::Hwp, Format::Hwpx] {
+        let mut d = open(&blank());
+        let cell = d.create_table(START, 2, 2).unwrap();
+        let cap = d.insert_table_caption(cell).unwrap();
+        assert!(matches!(
+            cap,
+            Pos::Cell {
+                cell: CAPTION_CELL,
+                ..
+            }
+        ));
+        assert!(d.insert_table_caption(cell).is_err(), "only one caption");
+        let end = d.insert_text(cap, "실험 결과").unwrap();
+        let text = d.range_text(d.container_range(cap));
+        assert!(
+            text.starts_with('표') && text.ends_with("실험 결과"),
+            "{text:?}"
+        );
+        // the caption is drawn and a click on its text lands in it
+        let r = d.caret_rect(end).unwrap();
+        match d.hit_test(r.page, r.x - 2.0, r.y + r.height / 2.0).unwrap() {
+            Hit::Editable(p) => assert!(
+                matches!(
+                    p,
+                    Pos::Cell {
+                        cell: CAPTION_CELL,
+                        ..
+                    }
+                ),
+                "{p:?}"
+            ),
+            h => panic!("{h:?}"),
+        }
+        let bytes = d.serialize(fmt).unwrap().0;
+        Document::validate(&bytes).unwrap();
+        let mut back = Document::from_bytes(&bytes, fmt).unwrap();
+        assert_eq!(back.range_text(back.container_range(cap)), text, "{fmt:?}");
+        back.remove_table_caption(cell).unwrap();
+        assert_eq!(back.para_count(cap), 0, "{fmt:?}");
+    }
+}
+
+#[test]
+fn tab_stops_set_read_save_and_lay_out() {
+    use hwpedit_engine::{TabKind, TabStop};
+    let tabs = vec![
+        TabStop {
+            pos_pt: 300.0,
+            kind: TabKind::Right,
+            fill: 0,
+        },
+        TabStop {
+            pos_pt: 100.0,
+            kind: TabKind::Center,
+            fill: 2,
+        },
+    ];
+    let set = ParaFormat {
+        tab_stops: Some(tabs.clone()),
+        tab_auto_right: Some(false),
+        ..Default::default()
+    };
+    let mut d = open(&blank());
+    let end = d.insert_text(START, "가\t중\t끝").unwrap();
+    let before = d.para_state(START).unwrap();
+    d.set_para_format(Range { start: START, end }, &set)
+        .unwrap();
+    let st = d.para_state(START).unwrap();
+    let mut want = tabs.clone();
+    want.sort_by(|a, b| a.pos_pt.total_cmp(&b.pos_pt));
+    assert_eq!(st.tab_stops, want);
+    assert!(!st.tab_auto_right);
+    // 중 is centred on the 가운데 탭 at 100pt, 끝 ends at the 오른쪽 탭 at 300pt
+    // (x from the paragraph's left edge)
+    let left = d.caret_rect(START).unwrap().x;
+    let x_at = |d: &Document, k: usize| d.caret_rect(START.with_offset(k)).unwrap().x - left;
+    let px_per_pt = 96.0 / 72.0;
+    let mid = (x_at(&d, 2) + x_at(&d, 3)) / 2.0;
+    assert!(
+        (mid - 100.0 * px_per_pt).abs() < 2.0,
+        "중 centred at {mid}px"
+    );
+    let x = x_at(&d, 5);
+    assert!((x - 300.0 * px_per_pt).abs() < 2.0, "끝 ends at {x}px");
+    for fmt in [Format::Hwp, Format::Hwpx] {
+        let bytes = d.serialize(fmt).unwrap().0;
+        Document::validate(&bytes).unwrap();
+        let back = Document::from_bytes(&bytes, fmt).unwrap();
+        let st = back.para_state(START).unwrap();
+        assert_eq!(st.tab_stops, want, "{fmt:?}");
+        assert!(!st.tab_auto_right, "{fmt:?}");
+    }
+    // a document opened from HWPX (saved through the partial rewrite) keeps them too
+    let x = open(&blank()).serialize(Format::Hwpx).unwrap().0;
+    let mut h = Document::from_bytes(&x, Format::Hwpx).unwrap();
+    let hend = h.insert_text(START, "가\t중\t끝").unwrap();
+    h.set_para_format(
+        Range {
+            start: START,
+            end: hend,
+        },
+        &set,
+    )
+    .unwrap();
+    let saved = h.serialize(Format::Hwpx).unwrap().0;
+    let back = Document::from_bytes(&saved, Format::Hwpx).unwrap();
+    assert_eq!(
+        back.para_state(START).unwrap().tab_stops,
+        want,
+        "HWPX opened"
+    );
+    // clearing: no tabs; and undo brings back the paragraph's old ones
+    d.set_para_format(
+        Range { start: START, end },
+        &ParaFormat {
+            tab_stops: Some(vec![]),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(d.para_state(START).unwrap().tab_stops.is_empty());
+    d.undo(end).unwrap();
+    d.undo(end).unwrap();
+    assert_eq!(d.para_state(START).unwrap().tab_stops, before.tab_stops);
+}
+
+#[test]
+fn number_shape_numbers_with_its_formats_and_survives_save() {
+    use hwpedit_engine::NumberShape;
+    const ROMAN: NumberShape = [
+        ("^1.", 2),
+        ("^2.", 4),
+        ("^3.", 0),
+        ("^4)", 5),
+        ("(^5)", 0),
+        ("(^6)", 5),
+        ("^7", 1),
+    ];
+    let glyphs = |d: &Document| -> String {
+        d.render_page_svg(0)
+            .unwrap()
+            .split("</text>")
+            .filter_map(|t| t.rsplit('>').next())
+            .collect::<String>()
+            .trim_end()
+            .to_owned()
+    };
+    let mut d = open(&blank());
+    let [a, b, c] = three_paras(&mut d);
+    // b is already a 문단 번호 one level down: it keeps that level
+    d.set_list(Range::new(b, b).unwrap(), ListKind::Number, '●')
+        .unwrap();
+    d.change_level(Range::new(b, b).unwrap(), 1).unwrap();
+    d.set_number_shape(Range::new(a, c).unwrap(), &ROMAN)
+        .unwrap();
+    assert_eq!(glyphs(&d), "I.하나A.둘II.셋");
+    for (f, back) in reopen_both(&d) {
+        assert_eq!(glyphs(&back), "I.하나A.둘II.셋", "{f:?}");
+    }
+    // the plain 문단 번호 stays Hwp's own shape, counting apart
+    let mut e = open(&blank());
+    let [a, b, _] = three_paras(&mut e);
+    e.set_number_shape(Range::new(a, a).unwrap(), &ROMAN)
+        .unwrap();
+    e.set_list(Range::new(b, b).unwrap(), ListKind::Number, '●')
+        .unwrap();
+    assert_eq!(glyphs(&e), "I.하나1.둘셋");
+    e.undo(START).unwrap();
+    e.undo(START).unwrap();
+    assert_eq!(glyphs(&e), "하나둘셋");
+}
+
+#[test]
+fn outline_shape_renumbers_every_outline_paragraph() {
+    use hwpedit_engine::NumberShape;
+    const ROMAN: NumberShape = [
+        ("^1.", 2),
+        ("^2.", 4),
+        ("^3.", 0),
+        ("^4)", 5),
+        ("(^5)", 0),
+        ("(^6)", 5),
+        ("^7", 1),
+    ];
+    let glyphs = |d: &Document| -> String {
+        d.render_page_svg(0)
+            .unwrap()
+            .split("</text>")
+            .filter_map(|t| t.rsplit('>').next())
+            .collect::<String>()
+            .trim_end()
+            .to_owned()
+    };
+    let mut d = open(&blank());
+    let [a, b, c] = three_paras(&mut d);
+    d.apply_outline(Range::new(a, a).unwrap(), 0).unwrap();
+    d.apply_outline(Range::new(b, b).unwrap(), 1).unwrap();
+    d.set_list(Range::new(c, c).unwrap(), ListKind::Number, '●')
+        .unwrap();
+    let before = glyphs(&d);
+    assert_eq!(before, "1.하나가.둘1.셋");
+    d.set_outline_shape(a, &ROMAN).unwrap();
+    for (f, back) in reopen_both(&d) {
+        assert_eq!(glyphs(&back), "I.하나A.둘1.셋", "{f:?}");
+    }
+    // 개요 takes the new shape; the 문단 번호 keeps its own
+    assert_eq!(glyphs(&d), "I.하나A.둘1.셋");
+    d.undo(a).unwrap();
+    assert_eq!(glyphs(&d), before);
+}
+
+#[test]
+fn pictures_go_in_table_cells_and_move_there() {
+    let mut d = open(&blank());
+    let c = d.create_table(START, 2, 2).unwrap();
+    let a = d.insert_text(c, "칸").unwrap();
+    d.insert_picture(
+        a,
+        include_bytes!("../../app/examples/lab-picture.png"),
+        "png",
+        (120, 60),
+        30.0,
+    )
+    .unwrap();
+    let objs = d.objects_on_page(0);
+    assert_eq!(objs.len(), 1, "{objs:?}");
+    let o = objs[0];
+    assert!(o.picture && !o.inline);
+    assert!(matches!(o.pos, Pos::Cell { cell: 0, .. }), "{:?}", o.pos);
+    // the row grew to hold it: the cell below starts under the picture
+    let Pos::Cell {
+        section,
+        parent_para,
+        control,
+        ..
+    } = c
+    else {
+        panic!()
+    };
+    let below = Pos::Cell {
+        section,
+        parent_para,
+        control,
+        cell: 2,
+        cell_para: 0,
+        offset: 0,
+    };
+    let r = d.caret_rect(below).unwrap();
+    assert!(r.y >= o.rect.1 + o.rect.3, "{r:?} {:?}", o.rect);
+    let p = d.object_props(&o).unwrap();
+    assert!((p.width_mm - 30.0).abs() < 0.1, "{p:?}");
+    // moved 20 px right inside the cell
+    let (x, y, w, h) = o.rect;
+    d.set_object_rect(&o, (x + 20.0, y, w, h)).unwrap();
+    let m = d.objects_on_page(0)[0];
+    assert!(
+        (m.rect.0 - (x + 20.0)).abs() < 1.0,
+        "{:?} → {:?}",
+        o.rect,
+        m.rect
+    );
+    assert_eq!(m.pos, o.pos);
+    // properties and 그림 바꾸기 work there too
+    let mut q = d.object_props(&m).unwrap();
+    q.picture.as_mut().unwrap().effect = "GrayScale".into();
+    d.set_object_props(&m, &q).unwrap();
+    let m = d.objects_on_page(0)[0];
+    d.replace_picture(&m, include_bytes!("replace-picture.png"), "png", (40, 80))
+        .unwrap();
+    let m = d.objects_on_page(0)[0];
+    assert_eq!(d.object_props(&m).unwrap().picture, q.picture);
+    for (f, back) in reopen_both(&d) {
+        let b = back.objects_on_page(0);
+        assert_eq!(b.len(), 1, "{f:?}");
+        assert_eq!(b[0].pos, m.pos, "{f:?}");
+        assert!(
+            (b[0].rect.0 - m.rect.0).abs() < 1.0,
+            "{f:?} {:?} {:?}",
+            b[0].rect,
+            m.rect
+        );
+        assert_eq!(
+            back.object_props(&b[0]).unwrap().picture,
+            q.picture,
+            "{f:?}"
+        );
+    }
+    d.delete_object(m.pos, m.control).unwrap();
+    assert!(d.objects_on_page(0).is_empty());
+    for _ in 0..5 {
+        d.undo(START).unwrap();
+    }
+    assert!(d.objects_on_page(0).is_empty());
 }

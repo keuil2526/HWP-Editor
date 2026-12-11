@@ -37,7 +37,7 @@ pub enum Pos {
         para: usize,
         offset: usize,
     },
-    /// Paragraph inside a (non-nested) table cell.
+    /// Paragraph inside a (non-nested) table cell, or a 글상자 (`cell` 0 of a drawing object).
     Cell {
         section: usize,
         parent_para: usize,
@@ -46,12 +46,99 @@ pub enum Pos {
         cell_para: usize,
         offset: usize,
     },
+    /// Paragraph inside a table or 글상자 nested in a cell (표 안의 표, 글상자 안의 표 …):
+    /// `path` runs from the body paragraph's control down to the paragraph.
+    Nested {
+        section: usize,
+        parent_para: usize,
+        path: CellPath,
+        offset: usize,
+    },
+}
+
+/// `cell` of a [`Pos::Cell`] in a table's 캡션 (rhwp's sentinel).
+pub const CAPTION_CELL: usize = 65534;
+
+/// Deepest nesting [`Pos::Nested`] can address.
+pub const MAX_NESTING: usize = 6;
+
+/// `(control, cell, cell_para)` steps from a body paragraph down to a nested paragraph.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct CellPath {
+    len: u8,
+    steps: [(u32, u32, u32); MAX_NESTING],
+}
+
+impl CellPath {
+    /// `None` if `steps` is empty or deeper than [`MAX_NESTING`].
+    pub fn new(steps: &[(usize, usize, usize)]) -> Option<CellPath> {
+        if steps.is_empty() || steps.len() > MAX_NESTING {
+            return None;
+        }
+        let mut p = CellPath {
+            len: steps.len() as u8,
+            steps: [(0, 0, 0); MAX_NESTING],
+        };
+        for (d, &(c, k, q)) in p.steps.iter_mut().zip(steps) {
+            *d = (c as u32, k as u32, q as u32);
+        }
+        Some(p)
+    }
+
+    pub fn steps(&self) -> Vec<(usize, usize, usize)> {
+        self.steps[..self.len as usize]
+            .iter()
+            .map(|&(c, k, q)| (c as usize, k as usize, q as usize))
+            .collect()
+    }
+
+    pub fn depth(&self) -> usize {
+        self.len as usize
+    }
+
+    /// Paragraph index in the innermost cell.
+    pub fn para(&self) -> usize {
+        self.steps[self.len as usize - 1].2 as usize
+    }
+
+    pub fn with_para(mut self, para: usize) -> CellPath {
+        self.steps[self.len as usize - 1].2 = para as u32;
+        self
+    }
+
+    /// The path as rhwp's `cellPath` JSON.
+    pub fn json(&self) -> String {
+        let v: Vec<Value> = self
+            .steps()
+            .into_iter()
+            .map(|(c, k, q)| {
+                serde_json::json!({"controlIndex": c, "cellIndex": k, "cellParaIndex": q})
+            })
+            .collect();
+        Value::Array(v).to_string()
+    }
 }
 
 impl Pos {
+    pub fn section(&self) -> usize {
+        section_of(*self)
+    }
+
+    /// Paragraph index within its container (body, cell or 글상자).
+    pub fn para(&self) -> usize {
+        para_of(*self)
+    }
+
+    /// Paragraph `i` of the same container, same offset.
+    pub fn with_para(self, i: usize) -> Pos {
+        with_para(self, i)
+    }
+
     pub fn offset(&self) -> usize {
         match *self {
-            Pos::Body { offset, .. } | Pos::Cell { offset, .. } => offset,
+            Pos::Body { offset, .. } | Pos::Cell { offset, .. } | Pos::Nested { offset, .. } => {
+                offset
+            }
         }
     }
 
@@ -75,6 +162,17 @@ impl Pos {
                 control,
                 cell,
                 cell_para,
+                offset,
+            },
+            Pos::Nested {
+                section,
+                parent_para,
+                path,
+                ..
+            } => Pos::Nested {
+                section,
+                parent_para,
+                path,
                 offset,
             },
         }
@@ -139,6 +237,17 @@ pub fn same_table(a: Pos, b: Pos) -> bool {
     ) if (s1, p1, c1) == (s2, p2, c2))
 }
 
+/// One chart's data as rhwp reads it: category labels and (name, values) series.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ChartData {
+    pub index: usize,
+    /// rhwp could read the chart's data (else it cannot be edited).
+    pub ok: bool,
+    pub plot: String,
+    pub labels: Vec<String>,
+    pub series: Vec<(String, Vec<String>)>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct PageSize {
     pub width: f64,
@@ -179,11 +288,24 @@ pub struct Range {
     pub end: Pos,
 }
 
+/// In a table's 캡션 rhwp counts the number (자동 번호) as one character position, like
+/// an inline object in body text.
+fn is_caption(p: Pos) -> bool {
+    matches!(
+        p,
+        Pos::Cell {
+            cell: CAPTION_CELL,
+            ..
+        }
+    )
+}
+
 /// Paragraph index within its container (body paragraph or cell paragraph).
 fn para_of(p: Pos) -> usize {
     match p {
         Pos::Body { para, .. } => para,
         Pos::Cell { cell_para, .. } => cell_para,
+        Pos::Nested { path, .. } => path.para(),
     }
 }
 
@@ -209,6 +331,17 @@ fn with_para(p: Pos, i: usize) -> Pos {
             control,
             cell,
             cell_para: i,
+            offset,
+        },
+        Pos::Nested {
+            section,
+            parent_para,
+            path,
+            offset,
+        } => Pos::Nested {
+            section,
+            parent_para,
+            path: path.with_para(i),
             offset,
         },
     }
@@ -308,6 +441,43 @@ pub struct ParaFormat {
     pub keep_with_next: Option<bool>,
     pub keep_lines: Option<bool>,
     pub page_break_before: Option<bool>,
+    /// 탭 설정: the paragraph's own tab stops (replacing all of them), and the 자동 탭s
+    /// (내어쓰기용 at the hanging indent, 문단 오른쪽 끝).
+    pub tab_stops: Option<Vec<TabStop>>,
+    pub tab_auto_left: Option<bool>,
+    pub tab_auto_right: Option<bool>,
+}
+
+/// One 탭 of a paragraph's 탭 설정.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TabStop {
+    /// From the paragraph's left edge (pt).
+    pub pos_pt: f64,
+    pub kind: TabKind,
+    /// 채울 모양: rhwp/HWPX line type (0 none, 1 solid, 2 dot, 3 dash, …).
+    pub fill: u8,
+}
+
+/// 탭 종류.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TabKind {
+    Left,
+    Right,
+    Center,
+    Decimal,
+}
+
+impl TabKind {
+    const ALL: [TabKind; 4] = [
+        TabKind::Left,
+        TabKind::Right,
+        TabKind::Center,
+        TabKind::Decimal,
+    ];
+
+    fn code(self) -> u8 {
+        self as u8
+    }
 }
 
 /// Hwp's 줄 간격 종류.
@@ -351,6 +521,9 @@ pub struct ParaState {
     pub keep_with_next: bool,
     pub keep_lines: bool,
     pub page_break_before: bool,
+    pub tab_stops: Vec<TabStop>,
+    pub tab_auto_left: bool,
+    pub tab_auto_right: bool,
 }
 
 /// Hwp's 셀 속성 (셀 탭): 세로 정렬, 안 여백 지정, 제목 셀.
@@ -375,6 +548,8 @@ pub struct TableProps {
     pub repeat_header: bool,
     /// 모든 셀의 안 여백: 왼쪽, 오른쪽, 위쪽, 아래쪽 (mm).
     pub margins_mm: [f64; 4],
+    /// 글자처럼 취급. Such a table is never split across pages (rhwp places it whole).
+    pub treat_as_char: bool,
 }
 
 /// One border line: Hwp's 테두리 종류 (`kind`: 0 none, 1 solid, 2 dash, 3 dot, …, 8 double),
@@ -461,13 +636,411 @@ pub struct PageSetup {
     pub margin_gutter_mm: f64,
 }
 
-/// Hwp's 도형 kinds offered by 입력 › 도형, and 글상자.
+/// A 그림 or 도형 as drawn on a page ([`Document::objects_on_page`]).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ObjectBox {
+    /// Its paragraph (offset 0): a body paragraph, or the cell / 글상자 paragraph of a 그림
+    /// in one.
+    pub pos: Pos,
+    pub control: usize,
+    pub picture: bool,
+    pub line: bool,
+    /// 글자처럼 취급: moves with the text, so only its size can change here.
+    pub inline: bool,
+    /// 크기 고정.
+    pub size_protect: bool,
+    /// 글 뒤로: text over it is clicked before it.
+    pub behind_text: bool,
+    /// Drawn box: x, y, w, h in page px.
+    pub rect: (f64, f64, f64, f64),
+}
+
+/// Hwp's 도형 kinds offered by 입력 › 도형, and 글상자. Besides Hwp's own 직선, 직사각형,
+/// 타원 and 글상자 there are LibreOffice's basic shapes, block arrows, stars, flowchart
+/// symbols and a callout, saved as Hwp 다각형 (closed polygons) or, for 둥근 사각형,
+/// a 직사각형 with 모서리 곡률.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ShapeKind {
     Rectangle,
     Ellipse,
     Line,
     TextBox,
+    RoundRect,
+    Triangle,
+    RightTriangle,
+    Parallelogram,
+    Trapezoid,
+    Diamond,
+    Pentagon,
+    Hexagon,
+    Octagon,
+    Cross,
+    ArrowRight,
+    ArrowLeft,
+    ArrowUp,
+    ArrowDown,
+    ArrowLeftRight,
+    ArrowUpDown,
+    PentagonArrow,
+    Chevron,
+    Star4,
+    Star5,
+    Star6,
+    Star8,
+    ManualInput,
+    ManualOperation,
+    OffPage,
+    Merge,
+    Callout,
+}
+
+impl ShapeKind {
+    /// The 도형 gallery: group name and its kinds, in LibreOffice's order.
+    pub const GALLERY: &'static [(&'static str, &'static [ShapeKind])] = {
+        use ShapeKind::*;
+        &[
+            (
+                "기본 도형",
+                &[
+                    Line,
+                    Rectangle,
+                    RoundRect,
+                    Ellipse,
+                    Triangle,
+                    RightTriangle,
+                    Parallelogram,
+                    Trapezoid,
+                    Diamond,
+                    Pentagon,
+                    Hexagon,
+                    Octagon,
+                    Cross,
+                    TextBox,
+                ],
+            ),
+            (
+                "블록 화살표",
+                &[
+                    ArrowRight,
+                    ArrowLeft,
+                    ArrowUp,
+                    ArrowDown,
+                    ArrowLeftRight,
+                    ArrowUpDown,
+                    PentagonArrow,
+                    Chevron,
+                ],
+            ),
+            ("별", &[Star4, Star5, Star6, Star8]),
+            ("순서도", &[ManualInput, ManualOperation, OffPage, Merge]),
+            ("설명선", &[Callout]),
+        ]
+    };
+
+    /// Every kind, as `GALLERY` lists them.
+    pub fn all() -> impl Iterator<Item = ShapeKind> {
+        Self::GALLERY.iter().flat_map(|(_, k)| k.iter().copied())
+    }
+
+    /// Stable name (action targets).
+    pub fn id(self) -> &'static str {
+        use ShapeKind::*;
+        match self {
+            Rectangle => "rectangle",
+            Ellipse => "ellipse",
+            Line => "line",
+            TextBox => "textbox",
+            RoundRect => "round-rect",
+            Triangle => "triangle",
+            RightTriangle => "right-triangle",
+            Parallelogram => "parallelogram",
+            Trapezoid => "trapezoid",
+            Diamond => "diamond",
+            Pentagon => "pentagon",
+            Hexagon => "hexagon",
+            Octagon => "octagon",
+            Cross => "cross",
+            ArrowRight => "arrow-right",
+            ArrowLeft => "arrow-left",
+            ArrowUp => "arrow-up",
+            ArrowDown => "arrow-down",
+            ArrowLeftRight => "arrow-left-right",
+            ArrowUpDown => "arrow-up-down",
+            PentagonArrow => "pentagon-arrow",
+            Chevron => "chevron",
+            Star4 => "star4",
+            Star5 => "star5",
+            Star6 => "star6",
+            Star8 => "star8",
+            ManualInput => "manual-input",
+            ManualOperation => "manual-operation",
+            OffPage => "off-page",
+            Merge => "merge",
+            Callout => "callout",
+        }
+    }
+
+    pub fn from_id(id: &str) -> Option<ShapeKind> {
+        Self::all().find(|k| k.id() == id)
+    }
+
+    /// Name shown in the gallery.
+    pub fn label(self) -> &'static str {
+        use ShapeKind::*;
+        match self {
+            Rectangle => "직사각형",
+            Ellipse => "타원",
+            Line => "직선",
+            TextBox => "글상자",
+            RoundRect => "둥근 사각형",
+            Triangle => "이등변 삼각형",
+            RightTriangle => "직각 삼각형",
+            Parallelogram => "평행 사변형",
+            Trapezoid => "사다리꼴",
+            Diamond => "마름모",
+            Pentagon => "오각형",
+            Hexagon => "육각형",
+            Octagon => "팔각형",
+            Cross => "십자형",
+            ArrowRight => "오른쪽 화살표",
+            ArrowLeft => "왼쪽 화살표",
+            ArrowUp => "위쪽 화살표",
+            ArrowDown => "아래쪽 화살표",
+            ArrowLeftRight => "좌우 화살표",
+            ArrowUpDown => "상하 화살표",
+            PentagonArrow => "오각형 화살표",
+            Chevron => "갈매기형 수장",
+            Star4 => "꼭짓점 4개 별",
+            Star5 => "꼭짓점 5개 별",
+            Star6 => "꼭짓점 6개 별",
+            Star8 => "꼭짓점 8개 별",
+            ManualInput => "순서도: 수동 입력",
+            ManualOperation => "순서도: 수동 연산",
+            OffPage => "순서도: 페이지 연결자",
+            Merge => "순서도: 병합",
+            Callout => "사각형 설명선",
+        }
+    }
+
+    /// A 다각형 kind's corners in a 0–1 box (x right, y down), closed (the first corner
+    /// again at the end, which is how Hwp marks a polygon closed); None for the others.
+    pub fn outline(self) -> Option<Vec<(f64, f64)>> {
+        use ShapeKind::*;
+        let t = |p: &[(f64, f64)]| p.iter().map(|&(x, y)| (y, x)).collect::<Vec<_>>();
+        let mx = |p: &[(f64, f64)]| p.iter().map(|&(x, y)| (1.0 - x, y)).collect::<Vec<_>>();
+        let my = |p: &[(f64, f64)]| p.iter().map(|&(x, y)| (x, 1.0 - y)).collect::<Vec<_>>();
+        let right = [
+            (0.0, 0.25),
+            (0.6, 0.25),
+            (0.6, 0.0),
+            (1.0, 0.5),
+            (0.6, 1.0),
+            (0.6, 0.75),
+            (0.0, 0.75),
+        ];
+        let left_right = [
+            (0.0, 0.5),
+            (0.25, 0.0),
+            (0.25, 0.25),
+            (0.75, 0.25),
+            (0.75, 0.0),
+            (1.0, 0.5),
+            (0.75, 1.0),
+            (0.75, 0.75),
+            (0.25, 0.75),
+            (0.25, 1.0),
+        ];
+        let mut p: Vec<(f64, f64)> = match self {
+            Rectangle | Ellipse | Line | TextBox | RoundRect => return None,
+            Triangle => vec![(0.5, 0.0), (1.0, 1.0), (0.0, 1.0)],
+            RightTriangle => vec![(0.0, 0.0), (1.0, 1.0), (0.0, 1.0)],
+            Parallelogram => vec![(0.25, 0.0), (1.0, 0.0), (0.75, 1.0), (0.0, 1.0)],
+            Trapezoid => vec![(0.25, 0.0), (0.75, 0.0), (1.0, 1.0), (0.0, 1.0)],
+            Diamond => vec![(0.5, 0.0), (1.0, 0.5), (0.5, 1.0), (0.0, 0.5)],
+            Pentagon => star(5, 1.0),
+            Hexagon => vec![
+                (0.25, 0.0),
+                (0.75, 0.0),
+                (1.0, 0.5),
+                (0.75, 1.0),
+                (0.25, 1.0),
+                (0.0, 0.5),
+            ],
+            Octagon => vec![
+                (0.3, 0.0),
+                (0.7, 0.0),
+                (1.0, 0.3),
+                (1.0, 0.7),
+                (0.7, 1.0),
+                (0.3, 1.0),
+                (0.0, 0.7),
+                (0.0, 0.3),
+            ],
+            Cross => vec![
+                (0.3, 0.0),
+                (0.7, 0.0),
+                (0.7, 0.3),
+                (1.0, 0.3),
+                (1.0, 0.7),
+                (0.7, 0.7),
+                (0.7, 1.0),
+                (0.3, 1.0),
+                (0.3, 0.7),
+                (0.0, 0.7),
+                (0.0, 0.3),
+                (0.3, 0.3),
+            ],
+            ArrowRight => right.to_vec(),
+            ArrowLeft => mx(&right),
+            ArrowDown => t(&right),
+            ArrowUp => my(&t(&right)),
+            ArrowLeftRight => left_right.to_vec(),
+            ArrowUpDown => t(&left_right),
+            PentagonArrow => vec![(0.0, 0.0), (0.75, 0.0), (1.0, 0.5), (0.75, 1.0), (0.0, 1.0)],
+            Chevron => vec![
+                (0.0, 0.0),
+                (0.7, 0.0),
+                (1.0, 0.5),
+                (0.7, 1.0),
+                (0.0, 1.0),
+                (0.3, 0.5),
+            ],
+            Star4 => star(4, 0.3),
+            Star5 => star(5, 0.382),
+            Star6 => star(6, 0.577),
+            Star8 => star(8, 0.65),
+            ManualInput => vec![(0.0, 0.25), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)],
+            ManualOperation => vec![(0.0, 0.0), (1.0, 0.0), (0.8, 1.0), (0.2, 1.0)],
+            OffPage => vec![(0.0, 0.0), (1.0, 0.0), (1.0, 0.8), (0.5, 1.0), (0.0, 0.8)],
+            Merge => vec![(0.0, 0.0), (1.0, 0.0), (0.5, 1.0)],
+            Callout => vec![
+                (0.0, 0.0),
+                (1.0, 0.0),
+                (1.0, 0.75),
+                (0.45, 0.75),
+                (0.2, 1.0),
+                (0.25, 0.75),
+                (0.0, 0.75),
+            ],
+        };
+        p.push(p[0]);
+        Some(p)
+    }
+}
+
+/// Hwp's 개체 속성 of a picture or 도형: sizes and distances in mm, colours "#rrggbb",
+/// placement words as rhwp stores them (see the fields).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ObjectProps {
+    pub width_mm: f64,
+    pub height_mm: f64,
+    /// 크기 고정
+    pub size_protect: bool,
+    /// 글자처럼 취급
+    pub inline: bool,
+    /// 본문과의 배치: "Square" (어울림), "TopAndBottom" (자리 차지), "BehindText",
+    /// "InFrontOfText"; "Tight"/"Through" kept as found.
+    pub wrap: String,
+    /// 가로 기준 "Paper"/"Page"/"Column"/"Para", 정렬 "Left"/"Center"/"Right" (or
+    /// "Inside"/"Outside" as found) and the distance from it.
+    pub horz_rel: String,
+    pub horz_align: String,
+    pub horz_mm: f64,
+    /// 세로 기준 "Paper"/"Page"/"Para", 정렬 "Top"/"Center"/"Bottom" and distance.
+    pub vert_rel: String,
+    pub vert_align: String,
+    pub vert_mm: f64,
+    /// 쪽 영역 안으로 제한
+    pub restrict_in_page: bool,
+    /// 서로 겹침 허용
+    pub allow_overlap: bool,
+    /// 바깥 여백: left, right, top, bottom
+    pub margin_mm: [f64; 4],
+    /// 선, for 도형 only
+    pub line: Option<ShapeLine>,
+    /// 채우기, for closed 도형 only: `Some(None)` is 없음
+    pub fill: Option<Option<String>>,
+    /// 모서리 곡률 (%), for 직사각형 only
+    pub round_rate: Option<u8>,
+    /// 글상자: 안 여백 (left, right, top, bottom) and 세로 정렬 "Top"/"Center"/"Bottom"
+    pub text_box: Option<([f64; 4], String)>,
+    /// 그림 only: how the image is drawn
+    pub picture: Option<PictureLook>,
+}
+
+/// A 그림's 그림 효과, 밝기·대비 (−100…100 %) and 대칭.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PictureLook {
+    /// "RealPic" (효과 없음), "GrayScale" (회색조), "BlackWhite" (흑백), "Pattern8x8"
+    pub effect: String,
+    pub brightness: i8,
+    pub contrast: i8,
+    /// 좌우 대칭
+    pub horz_flip: bool,
+    /// 상하 대칭
+    pub vert_flip: bool,
+}
+
+/// A 도형's outline.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ShapeLine {
+    /// 선 종류 as rhwp reads Hwp's: 0 없음, 1 실선, 2 파선, 3 점선, 4 일점 쇄선,
+    /// 5 이점 쇄선, 6 긴 파선 (others kept as found)
+    pub kind: u32,
+    pub width_mm: f64,
+    pub color: String,
+}
+
+/// Hwp's 순서: where an object goes among the 그림·도형 of its 구역.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ZOrder {
+    /// 맨 앞으로
+    Front,
+    /// 맨 뒤로
+    Back,
+    /// 앞으로
+    Forward,
+    /// 뒤로
+    Backward,
+}
+
+/// Hwp COLORREF (0x00BBGGRR) as "#rrggbb".
+fn colorref_hex(c: u32) -> String {
+    format!(
+        "#{:02x}{:02x}{:02x}",
+        c & 0xff,
+        (c >> 8) & 0xff,
+        (c >> 16) & 0xff
+    )
+}
+
+/// "#rrggbb" as a Hwp COLORREF.
+fn hex_colorref(s: &str) -> Option<u32> {
+    let v = u32::from_str_radix(s.strip_prefix('#')?, 16).ok()?;
+    Some(((v & 0xff) << 16) | (v & 0xff00) | (v >> 16))
+}
+
+/// A regular `n`-pointed star (inner radius `inner` of the outer; 1 = a regular
+/// polygon), point up, stretched to fill the 0–1 box.
+fn star(n: usize, inner: f64) -> Vec<(f64, f64)> {
+    let k = if inner >= 1.0 { 1 } else { 2 };
+    let pts: Vec<(f64, f64)> = (0..n * k)
+        .map(|i| {
+            let a =
+                -std::f64::consts::FRAC_PI_2 + std::f64::consts::TAU * i as f64 / (n * k) as f64;
+            let r = if i % 2 == 1 { inner } else { 1.0 };
+            (r * a.cos(), r * a.sin())
+        })
+        .collect();
+    let (x0, x1) = pts
+        .iter()
+        .fold((f64::MAX, f64::MIN), |(a, b), p| (a.min(p.0), b.max(p.0)));
+    let (y0, y1) = pts
+        .iter()
+        .fold((f64::MAX, f64::MIN), |(a, b), p| (a.min(p.1), b.max(p.1)));
+    pts.iter()
+        .map(|&(x, y)| ((x - x0) / (x1 - x0), (y - y0) / (y1 - y0)))
+        .collect()
 }
 
 /// Hwp's 쪽 테두리/배경 (양쪽): borders (left, right, top, bottom), 배경 colour, 위치
@@ -506,7 +1079,9 @@ pub struct PageHide {
 
 fn section_of(p: Pos) -> usize {
     match p {
-        Pos::Body { section, .. } | Pos::Cell { section, .. } => section,
+        Pos::Body { section, .. } | Pos::Cell { section, .. } | Pos::Nested { section, .. } => {
+            section
+        }
     }
 }
 
@@ -523,6 +1098,9 @@ pub struct SelRect {
 pub struct Document {
     core: DocumentCore,
     format: Format,
+    /// An edit turned off 글자처럼 취급 on a table that outgrew the page (see
+    /// `unpin_table_taller_than_page`); the UI says so once.
+    unpinned_table: bool,
     undo: Vec<Checkpoint>,
     redo: Vec<Checkpoint>,
     /// Generation of the current model; bumped by every successful edit.
@@ -544,6 +1122,8 @@ pub struct Document {
     /// saving keeps the original bytes of whatever the edit did not touch.
     hwpx_source: Option<std::rc::Rc<[u8]>>,
     hwpx_base: std::cell::OnceCell<Option<Vec<u8>>>,
+    /// A 글상자 was made in this session (see [`Document::has_new_text_box`]).
+    new_text_box: bool,
 }
 
 /// How [`Document::set_preedit`] puts the composed text in, matching how the
@@ -581,11 +1161,13 @@ impl Document {
             next_gen: 1,
             saved_gen: 0,
             last_step: None,
+            unpinned_table: false,
             removed: loss::Inventory::new(),
             sel_cache: Default::default(),
             preedit: None,
             hwpx_source: (format == Format::Hwpx).then(|| bytes.into()),
             hwpx_base: Default::default(),
+            new_text_box: false,
         })
     }
 
@@ -612,11 +1194,13 @@ impl Document {
             next_gen: 1,
             saved_gen: 0,
             last_step: None,
+            unpinned_table: false,
             removed: loss::Inventory::new(),
             sel_cache: Default::default(),
             preedit: None,
             hwpx_source: None,
             hwpx_base: Default::default(),
+            new_text_box: false,
         })
     }
 
@@ -762,11 +1346,15 @@ impl Document {
             }
         }
         let host = self.table_host(caret);
+        let tac_before = host.and_then(|_| self.tac_table_height(caret));
         match f(&mut self.core) {
             Ok(v) => {
                 // an edit inside a table can change its height: keep the stored height and
                 // the positions of what follows in step (same undo step)
                 if host.is_some() && self.table_host(caret) == host {
+                    if self.unpin_table_taller_than_page(caret, tac_before) {
+                        self.unpinned_table = true;
+                    }
                     self.sync_table_flow(caret);
                 }
                 // reflow drops the 문단 머리 line flag; restore it on the edited paragraph
@@ -795,7 +1383,163 @@ impl Document {
     }
 
     /// (section, paragraph, control, controls in that paragraph) of the table at `pos`.
+    /// The body-level table cell holding `pos`: itself for a cell, the outermost cell
+    /// for a nested position (`None` in a body paragraph or under a 글상자).
+    fn outer_cell(pos: Pos) -> Option<Pos> {
+        match pos {
+            Pos::Body { .. } => None,
+            Pos::Cell { .. } => Some(pos),
+            Pos::Nested {
+                section,
+                parent_para,
+                path,
+                ..
+            } => {
+                let (control, cell, cell_para) = path.steps()[0];
+                Some(Pos::Cell {
+                    section,
+                    parent_para,
+                    control,
+                    cell,
+                    cell_para,
+                    offset: 0,
+                })
+            }
+        }
+    }
+
+    /// Measured height (px) of the 글자처럼 취급 body-level table holding `pos`.
+    fn tac_table_height(&mut self, pos: Pos) -> Option<f64> {
+        let Some(Pos::Cell {
+            section,
+            parent_para,
+            control,
+            ..
+        }) = Self::outer_cell(pos)
+        else {
+            return None;
+        };
+        let tac = matches!(
+            self.core.document().sections[section].paragraphs[parent_para].controls.get(control),
+            Some(rhwp::model::control::Control::Table(t)) if t.common.treat_as_char
+        );
+        if !tac {
+            return None;
+        }
+        self.core
+            .measured_table_height_px(section, parent_para, control)
+    }
+
+    /// The text-area height (px) of the page `pos` is on.
+    fn body_height_at(&self, pos: Pos) -> Option<f64> {
+        let page = self.caret_rect(pos).ok()?.page;
+        let ps = self.page_size(page).ok()?;
+        Some(ps.height - ps.margins.1 - ps.margins.3)
+    }
+
+    /// A 글자처럼 취급 table is never split across pages, so once edits make the
+    /// body-level table holding `pos` taller than the text area, it would run off the
+    /// page: turn 글자처럼 취급 off so it goes on over the next page. Call inside the
+    /// edit's undo step. True if it did.
+    /// Only an edit that made the table taller (`before`: its height then) counts, so
+    /// turning 글자처럼 취급 back on in 표 속성 stays on.
+    fn unpin_table_taller_than_page(&mut self, pos: Pos, before: Option<f64>) -> bool {
+        let Some(before) = before else {
+            return false;
+        };
+        let Some(Pos::Cell {
+            section,
+            parent_para,
+            control,
+            ..
+        }) = Self::outer_cell(pos)
+        else {
+            return false;
+        };
+        let Some(h) = self.tac_table_height(pos) else {
+            return false;
+        };
+        if h <= before + 0.5 {
+            return false;
+        }
+        if self.body_height_at(pos).is_none_or(|body| h <= body + 0.5) {
+            return false;
+        }
+        self.core
+            .set_table_properties_native(section, parent_para, control, r#"{"treatAsChar":false}"#)
+            .is_ok()
+    }
+
+    /// Body-level 글자처럼 취급 tables already taller than their page's text area (a file
+    /// written by a tool that never re-measured them) run off the page uncut: turn
+    /// 글자처럼 취급 off on each, as one undo step. How many it turned off.
+    pub fn unpin_tables_taller_than_page(&mut self) -> usize {
+        let mut tall = Vec::new();
+        for (section, sec) in self.core.document().sections.iter().enumerate() {
+            for (parent_para, para) in sec.paragraphs.iter().enumerate() {
+                for (control, c) in para.controls.iter().enumerate() {
+                    if matches!(c, rhwp::model::control::Control::Table(t) if t.common.treat_as_char)
+                    {
+                        tall.push(Pos::Cell {
+                            section,
+                            parent_para,
+                            control,
+                            cell: 0,
+                            cell_para: 0,
+                            offset: 0,
+                        });
+                    }
+                }
+            }
+        }
+        tall.retain(|&pos| {
+            let h = self.tac_table_height(pos);
+            h.zip(self.body_height_at(pos))
+                .is_some_and(|(h, body)| h > body + 0.5)
+        });
+        if tall.is_empty() {
+            return 0;
+        }
+        let start = Pos::Body {
+            section: 0,
+            para: 0,
+            offset: 0,
+        };
+        let n = tall.len();
+        let done = self.mutate(Step::Other, start, |core| {
+            for pos in &tall {
+                if let Pos::Cell {
+                    section,
+                    parent_para,
+                    control,
+                    ..
+                } = *pos
+                {
+                    core.set_table_properties_native(
+                        section,
+                        parent_para,
+                        control,
+                        r#"{"treatAsChar":false}"#,
+                    )
+                    .map_err(err)?;
+                }
+            }
+            Ok(())
+        });
+        if done.is_ok() {
+            n
+        } else {
+            0
+        }
+    }
+
+    /// True once after an edit turned off 글자처럼 취급 on a table taller than the page.
+    pub fn take_unpinned_table(&mut self) -> bool {
+        std::mem::take(&mut self.unpinned_table)
+    }
+
     fn table_host(&self, pos: Pos) -> Option<(usize, usize, usize, usize)> {
+        let pos = Self::outer_cell(pos)?;
         let Pos::Cell {
             section,
             parent_para,
@@ -933,9 +1677,28 @@ impl Document {
                 .and_then(Value::as_array)
                 .map_or(1, Vec::len);
             if depth > 1 {
-                return Ok(Hit::ReadOnly(
-                    "중첩 표 안의 편집은 아직 지원하지 않습니다".into(),
-                ));
+                let steps: Option<Vec<(usize, usize, usize)>> = v
+                    .get("cellPath")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .map(|e| {
+                        Some((
+                            u(e, "controlIndex").ok()?,
+                            u(e, "cellIndex").ok()?,
+                            u(e, "cellParaIndex").ok()?,
+                        ))
+                    })
+                    .collect();
+                return Ok(match steps.as_deref().and_then(CellPath::new) {
+                    Some(path) => Hit::Editable(Pos::Nested {
+                        section,
+                        parent_para: u(&v, "parentParaIndex")?,
+                        path,
+                        offset,
+                    }),
+                    None => Hit::ReadOnly("너무 깊이 중첩된 표입니다".into()),
+                });
             }
             return Ok(Hit::Editable(Pos::Cell {
                 section,
@@ -978,7 +1741,7 @@ impl Document {
         let t = pos.offset();
         let objects = p.controls.iter().enumerate().filter(|(i, c)| {
             let k = at.get(*i).copied().unwrap_or(usize::MAX);
-            c.is_logical_inline() && (k < t || after_object && k == t)
+            (c.is_logical_inline() || is_caption(pos)) && (k < t || after_object && k == t)
         });
         t + objects.count()
     }
@@ -995,7 +1758,7 @@ impl Document {
             .controls
             .iter()
             .zip(&at)
-            .filter(|(c, _)| c.is_logical_inline())
+            .filter(|(c, _)| c.is_logical_inline() || is_caption(pos))
             .map(|(_, &k)| k)
             .collect();
         let before = inline.iter().filter(|&&k| k < l).count();
@@ -1024,6 +1787,15 @@ impl Document {
                 cell_para,
                 offset,
             ),
+            Pos::Nested {
+                section,
+                parent_para,
+                path,
+                offset,
+            } => {
+                self.core
+                    .get_cursor_rect_by_path_native(section, parent_para, &path.json(), offset)
+            }
         }
         .map_err(err)?;
         let v = json(&s)?;
@@ -1044,33 +1816,64 @@ impl Document {
         })
     }
 
-    fn paragraph(&self, pos: Pos) -> Option<&rhwp::model::paragraph::Paragraph> {
+    /// Paragraphs of the container of `pos`: the body section, a table cell, or a
+    /// 글상자 (a drawing object's text box, addressed as cell 0).
+    fn container_paras(&self, pos: Pos) -> Option<&[rhwp::model::paragraph::Paragraph]> {
+        use rhwp::model::control::Control;
         let doc = self.core.document();
         match pos {
-            Pos::Body { section, para, .. } => doc.sections.get(section)?.paragraphs.get(para),
+            Pos::Body { section, .. } => Some(&doc.sections.get(section)?.paragraphs),
             Pos::Cell {
                 section,
                 parent_para,
                 control,
                 cell,
-                cell_para,
                 ..
             } => {
-                match doc
+                let c = doc
                     .sections
                     .get(section)?
                     .paragraphs
                     .get(parent_para)?
                     .controls
-                    .get(control)?
-                {
-                    rhwp::model::control::Control::Table(t) => {
-                        t.cells.get(cell)?.paragraphs.get(cell_para)
+                    .get(control)?;
+                match c {
+                    Control::Table(t) if cell == CAPTION_CELL => {
+                        Some(&t.caption.as_ref()?.paragraphs)
+                    }
+                    Control::Table(t) => Some(&t.cells.get(cell)?.paragraphs),
+                    Control::Shape(s) if cell == 0 => {
+                        Some(&s.drawing()?.text_box.as_ref()?.paragraphs)
                     }
                     _ => None,
                 }
             }
+            Pos::Nested {
+                section,
+                parent_para,
+                path,
+                ..
+            } => {
+                let mut paras: &[rhwp::model::paragraph::Paragraph] =
+                    &doc.sections.get(section)?.paragraphs;
+                let mut para = parent_para;
+                for (control, cell, cell_para) in path.steps() {
+                    paras = match paras.get(para)?.controls.get(control)? {
+                        Control::Table(t) => &t.cells.get(cell)?.paragraphs,
+                        Control::Shape(s) if cell == 0 => {
+                            &s.drawing()?.text_box.as_ref()?.paragraphs
+                        }
+                        _ => return None,
+                    };
+                    para = cell_para;
+                }
+                Some(paras)
+            }
         }
+    }
+
+    fn paragraph(&self, pos: Pos) -> Option<&rhwp::model::paragraph::Paragraph> {
+        self.container_paras(pos)?.get(para_of(pos))
     }
 
     /// Number of characters (rhwp offsets are `char` indices into `Paragraph::text`) in the paragraph at `pos`.
@@ -1093,30 +1896,24 @@ impl Document {
         )
     }
 
+    /// Text of a selection within one container (body or one cell), paragraphs
+    /// joined by `\n`.
+    pub fn range_text(&self, r: Range) -> String {
+        let (a, b) = (para_of(r.start), para_of(r.end));
+        (a..=b)
+            .filter_map(|i| {
+                let p = self.paragraph(with_para(r.start, i))?;
+                let from = if i == a { r.start.offset() } else { 0 };
+                let to = if i == b { r.end.offset() } else { usize::MAX };
+                Some(p.text.chars().take(to).skip(from).collect::<String>())
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
     /// Number of paragraphs in the container of `pos` (body section or cell).
     pub fn para_count(&self, pos: Pos) -> usize {
-        let doc = self.core.document();
-        match pos {
-            Pos::Body { section, .. } => {
-                doc.sections.get(section).map_or(0, |s| s.paragraphs.len())
-            }
-            Pos::Cell {
-                section,
-                parent_para,
-                control,
-                cell,
-                ..
-            } => doc
-                .sections
-                .get(section)
-                .and_then(|s| s.paragraphs.get(parent_para))
-                .and_then(|p| p.controls.get(control))
-                .and_then(|c| match c {
-                    rhwp::model::control::Control::Table(t) => t.cells.get(cell),
-                    _ => None,
-                })
-                .map_or(0, |c| c.paragraphs.len()),
-        }
+        self.container_paras(pos).map_or(0, <[_]>::len)
     }
 
     /// Whole container of `pos` as a range (Ctrl+A).
@@ -1148,26 +1945,39 @@ impl Document {
         }
     }
 
-    /// Delete the inline object `control` of the body paragraph at `pos` (Backspace after
-    /// it, Delete before it).
+    /// Delete the object `control` of the paragraph at `pos` (Backspace after an inline
+    /// one, Delete before it, or a selected 그림·도형). In a cell: 수식 and 그림 only.
     pub fn delete_object(&mut self, pos: Pos, control: usize) -> Result<(), EngineError> {
-        if let Pos::Cell { .. } = pos {
-            let is_equation = self
-                .paragraph(pos)
-                .and_then(|p| p.controls.get(control))
-                .is_some_and(|c| matches!(c, rhwp::model::control::Control::Equation(_)));
-            if !is_equation {
+        if let Pos::Cell { .. } | Pos::Nested { .. } = pos {
+            use rhwp::model::control::Control;
+            let kind = self.paragraph(pos).and_then(|p| p.controls.get(control));
+            if !matches!(kind, Some(Control::Equation(_) | Control::Picture(_))) {
                 return Err(EngineError(
-                    "표 안에서는 수식만 이렇게 지울 수 있습니다".into(),
+                    "표 안에서는 수식·그림만 지울 수 있습니다".into(),
                 ));
             }
         }
+        let picture = matches!(
+            self.paragraph(pos).and_then(|p| p.controls.get(control)),
+            Some(rhwp::model::control::Control::Picture(_))
+        );
         self.mutate(Step::Other, pos, |core| {
             match pos {
                 Pos::Body { section, para, .. } => core.delete_control_native(section, para, control),
                 Pos::Cell { section, parent_para, control: table, cell, cell_para, .. } => {
-                    let path = serde_json::json!([{ "controlIdx": table, "cellIdx": cell, "cellParaIdx": cell_para }]);
-                    core.delete_cell_equation_control_by_path_native(section, parent_para, &path.to_string(), control)
+                    let path = serde_json::json!([{ "controlIdx": table, "cellIdx": cell, "cellParaIdx": cell_para }]).to_string();
+                    if picture {
+                        core.delete_cell_picture_control_by_path_native(section, parent_para, &path, control)
+                    } else {
+                        core.delete_cell_equation_control_by_path_native(section, parent_para, &path, control)
+                    }
+                }
+                Pos::Nested { section, parent_para, path, .. } => {
+                    if picture {
+                        core.delete_cell_picture_control_by_path_native(section, parent_para, &path.json(), control)
+                    } else {
+                        core.delete_cell_equation_control_by_path_native(section, parent_para, &path.json(), control)
+                    }
                 }
             }
             .map(drop)
@@ -1216,6 +2026,18 @@ impl Document {
                     offset,
                     text,
                 ),
+                Pos::Nested {
+                    section,
+                    parent_para,
+                    path,
+                    offset,
+                } => core.insert_text_in_cell_by_path(
+                    section,
+                    parent_para,
+                    &path.steps(),
+                    offset,
+                    text,
+                ),
             }
             .map_err(err)
         })?;
@@ -1252,6 +2074,18 @@ impl Document {
                     offset,
                     count,
                 ),
+                Pos::Nested {
+                    section,
+                    parent_para,
+                    path,
+                    offset,
+                } => core.delete_text_in_cell_by_path(
+                    section,
+                    parent_para,
+                    &path.steps(),
+                    offset,
+                    count,
+                ),
             }
             .map_err(err)
         })?;
@@ -1276,6 +2110,20 @@ impl Document {
                 ep,
                 eo,
                 Some((parent_para, control, cell)),
+            ),
+            Pos::Nested {
+                section,
+                parent_para,
+                path,
+                ..
+            } => core.delete_range_in_cell_by_path(
+                section,
+                parent_para,
+                &path.with_para(0).steps(),
+                sp,
+                so,
+                ep,
+                eo,
             ),
         }
         .map_err(err)?;
@@ -1317,6 +2165,18 @@ impl Document {
                     control,
                     cell,
                     cell_para,
+                    offset,
+                    text,
+                ),
+                Pos::Nested {
+                    section,
+                    parent_para,
+                    path,
+                    offset,
+                } => core.insert_text_in_cell_by_path(
+                    section,
+                    parent_para,
+                    &path.steps(),
                     offset,
                     text,
                 ),
@@ -1387,6 +2247,18 @@ impl Document {
                     logical,
                     None,
                 ),
+                Pos::Nested {
+                    section,
+                    parent_para,
+                    path,
+                    ..
+                } => core.split_paragraph_in_cell_by_path(
+                    section,
+                    parent_para,
+                    &path.steps(),
+                    logical,
+                    None,
+                ),
             }
             .map_err(err)
         })?;
@@ -1411,6 +2283,7 @@ impl Document {
                 cell_para: u(&v, "cellParaIndex")?,
                 offset: 0,
             },
+            p @ Pos::Nested { .. } => with_para(p, u(&v, "cellParaIndex")?).with_offset(0),
         })
     }
 
@@ -1437,6 +2310,12 @@ impl Document {
                     cell,
                     cell_para,
                 ),
+                Pos::Nested {
+                    section,
+                    parent_para,
+                    path,
+                    ..
+                } => core.merge_paragraph_in_cell_by_path(section, parent_para, &path.steps()),
             }
             .map_err(err)
         })?;
@@ -1462,6 +2341,7 @@ impl Document {
                 cell_para: u(&v, "cellParaIndex")?,
                 offset,
             },
+            p @ Pos::Nested { .. } => with_para(p, u(&v, "cellParaIndex")?).with_offset(offset),
         }))
     }
 
@@ -1571,6 +2451,17 @@ impl Document {
                 cell_para,
                 at,
             ),
+            Pos::Nested {
+                section,
+                parent_para,
+                path,
+                ..
+            } => self.core.get_cell_char_properties_at_by_path(
+                section,
+                parent_para,
+                &path.steps(),
+                at,
+            ),
         }
         .map_err(err)?;
         let v = json(&s)?;
@@ -1666,6 +2557,27 @@ impl Document {
         if let Some(v) = fmt.indent_pt {
             props.insert("indent".into(), len(v));
         }
+        if let Some(tabs) = &fmt.tab_stops {
+            let mut tabs = tabs.clone();
+            tabs.sort_by(|a, b| a.pos_pt.total_cmp(&b.pos_pt));
+            let tabs: Vec<Value> = tabs
+                .iter()
+                .map(|t| {
+                    serde_json::json!({
+                        "position": (t.pos_pt * PARA_UNITS_PER_PT).round() as i64,
+                        "type": t.kind.code(),
+                        "fill": t.fill,
+                    })
+                })
+                .collect();
+            props.insert("tabStops".into(), tabs.into());
+        }
+        if let Some(v) = fmt.tab_auto_left {
+            props.insert("tabAutoLeft".into(), v.into());
+        }
+        if let Some(v) = fmt.tab_auto_right {
+            props.insert("tabAutoRight".into(), v.into());
+        }
         if props.is_empty() {
             return Ok(());
         }
@@ -1694,6 +2606,14 @@ impl Document {
                 cell,
                 cell_para,
             ),
+            Pos::Nested {
+                section,
+                parent_para,
+                path,
+                ..
+            } => self
+                .core
+                .get_cell_para_properties_at_by_path(section, parent_para, &path.steps()),
         }
         .ok()?;
         let v = json(&s).ok()?;
@@ -1739,6 +2659,25 @@ impl Document {
             keep_with_next: flag("keepWithNext"),
             keep_lines: flag("keepLines"),
             page_break_before: flag("pageBreakBefore"),
+            tab_stops: v
+                .get("tabStops")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .map(|t| {
+                    let n = |k: &str| t.get(k).and_then(Value::as_f64).unwrap_or(0.0);
+                    TabStop {
+                        pos_pt: (n("position") / PARA_UNITS_PER_PT * 10.0).round() / 10.0,
+                        kind: TabKind::ALL
+                            .get(n("type") as usize)
+                            .copied()
+                            .unwrap_or(TabKind::Left),
+                        fill: n("fill") as u8,
+                    }
+                })
+                .collect(),
+            tab_auto_left: flag("tabAutoLeft"),
+            tab_auto_right: flag("tabAutoRight"),
         })
     }
 
@@ -1809,6 +2748,69 @@ impl Document {
             for i in para_of(r.start)..=para_of(r.end) {
                 apply_para_props(core, r.start, i, &props)?;
             }
+            Ok(())
+        })
+    }
+
+    /// Hwp's 문단 번호 모양: number every paragraph touched by `r` with `shape` (a numbering
+    /// shape reused or added for it). Paragraphs already numbered keep their level.
+    pub fn set_number_shape(&mut self, r: Range, shape: &NumberShape) -> Result<(), EngineError> {
+        let levels: Vec<(usize, u8)> = (para_of(r.start)..=para_of(r.end))
+            .map(|i| {
+                let level = self
+                    .list_at(with_para(r.start, i))
+                    .filter(|l| l.kind == ListKind::Number)
+                    .map_or(0, |l| l.level);
+                (i, level)
+            })
+            .collect();
+        self.mutate(Step::Other, r.end, |core| {
+            let id = ensure_numbering_shape(core, section_of(r.start), shape, true);
+            for (i, level) in &levels {
+                let props = format!(
+                    "{{\"headType\":\"Number\",\"numberingId\":{id},\"paraLevel\":{level}}}"
+                );
+                apply_para_props(core, r.start, *i, &props)?;
+            }
+            Ok(())
+        })
+    }
+
+    /// Hwp's 개요 번호 모양: the 개요 numbering of `at`'s section takes the level formats of
+    /// `shape`, so every 개요 paragraph there is numbered with it. A section without one
+    /// gets one (starting at 0, like Hwp's). One undo step.
+    pub fn set_outline_shape(&mut self, at: Pos, shape: &NumberShape) -> Result<(), EngineError> {
+        use rhwp::model::style::{Numbering, NumberingHead};
+        let section = at.section();
+        self.mutate(Step::Other, at, |core| {
+            let doc = core.document_mut();
+            let Some(sec) = doc.sections.get(section) else {
+                return Err(EngineError("구역이 없습니다".into()));
+            };
+            let id = sec.section_def.outline_numbering_id as usize;
+            let numberings = &mut doc.doc_info.numberings;
+            let n = if (1..=numberings.len()).contains(&id) {
+                &mut numberings[id - 1]
+            } else {
+                numberings.push(Numbering {
+                    heads: [NumberingHead {
+                        attr: 1 << 3,
+                        ..Default::default()
+                    }; 7],
+                    level_start_numbers: [1; 7],
+                    ..Default::default()
+                });
+                doc.sections[section].section_def.outline_numbering_id = numberings.len() as u16;
+                numberings.last_mut().expect("just pushed")
+            };
+            n.raw_data = None;
+            // the saved HWPX levels (incl. 8–10) describe the old formats
+            n.raw_para_heads = None;
+            for (i, (format, code)) in shape.iter().enumerate() {
+                n.level_formats[i] = (*format).to_owned();
+                n.heads[i].number_format = *code;
+            }
+            core.numberings_changed_native(section);
             Ok(())
         })
     }
@@ -1923,6 +2925,20 @@ impl Document {
                 ep,
                 eo,
             ),
+            Pos::Nested {
+                section,
+                parent_para,
+                path,
+                ..
+            } => self.core.copy_selection_in_cell_by_path_native(
+                section,
+                parent_para,
+                &path.steps(),
+                sp,
+                so,
+                ep,
+                eo,
+            ),
         }
         .map_err(err)?;
         Ok(json(&s)?
@@ -1968,6 +2984,17 @@ impl Document {
                     cell_para,
                     offset,
                 ),
+                Pos::Nested {
+                    section,
+                    parent_para,
+                    path,
+                    offset,
+                } => core.paste_internal_in_cell_by_path_native(
+                    section,
+                    parent_para,
+                    &path.steps(),
+                    offset,
+                ),
             }
             .map_err(err)
         })?;
@@ -1996,6 +3023,7 @@ impl Document {
                 cell_para: u(&v, "cellParaIdx")?,
                 offset,
             },
+            p @ Pos::Nested { .. } => with_para(p, u(&v, "cellParaIdx")?).with_offset(offset),
         })
     }
 
@@ -2182,40 +3210,173 @@ impl Document {
     /// position (see [`Self::insert_picture`]).
     pub fn insert_equation(&mut self, pos: Pos, script: &str) -> Result<Pos, EngineError> {
         self.mutate(Step::Other, pos, |core| {
-            match pos {
-                Pos::Body {
-                    section,
-                    para,
-                    offset,
-                } => core.insert_equation_native(section, para, offset, script, 1000, 0),
-                Pos::Cell {
-                    section,
-                    parent_para,
-                    control,
-                    cell,
-                    cell_para,
-                    offset,
-                } => core.insert_equation_in_cell_native(
-                    section,
-                    parent_para,
-                    control,
-                    cell,
-                    cell_para,
-                    offset,
-                    script,
-                    1000,
-                    0,
-                ),
-            }
-            .map_err(err)
+            Self::insert_equation_in(core, pos, script)
         })?;
         Ok(pos)
     }
 
+    /// Replace the selection `r` with an equation (see [`Self::insert_equation`]) as one
+    /// undo step; returns the equation's position.
+    pub fn replace_range_with_equation(
+        &mut self,
+        r: Range,
+        script: &str,
+    ) -> Result<Pos, EngineError> {
+        if r.is_empty() {
+            return self.insert_equation(r.start, script);
+        }
+        self.mutate(Step::Other, r.end, |core| {
+            Self::delete_range_in(core, r)?;
+            Self::insert_equation_in(core, r.start, script)
+        })?;
+        Ok(r.start)
+    }
+
+    fn insert_equation_in(
+        core: &mut DocumentCore,
+        pos: Pos,
+        script: &str,
+    ) -> Result<String, EngineError> {
+        match pos {
+            Pos::Body {
+                section,
+                para,
+                offset,
+            } => core.insert_equation_native(section, para, offset, script, 1000, 0),
+            Pos::Cell {
+                section,
+                parent_para,
+                control,
+                cell,
+                cell_para,
+                offset,
+            } => core.insert_equation_in_cell_native(
+                section,
+                parent_para,
+                control,
+                cell,
+                cell_para,
+                offset,
+                script,
+                1000,
+                0,
+            ),
+            Pos::Nested { .. } => return Err(NESTED_UNSUPPORTED()),
+        }
+        .map_err(err)
+    }
+
+    /// True once a 글상자 was made in this session (even if undone): Hwp 2022 could not
+    /// open an HWP file with a 글상자 rhwp made (2026-11), and that is not re-checked
+    /// since, so the app asks before saving one as HWP.
+    pub fn has_new_text_box(&self) -> bool {
+        self.new_text_box
+    }
+
+    /// Hwp's 도형 그리기: a `kind` shape dragged on `page` from `from` to `to` (page px).
+    /// It floats in front of the text (글 앞으로), placed from the paper's corner (종이
+    /// 기준) as rhwp makes it, anchored in the body paragraph under `from` (or the page's
+    /// first one). A 직선 runs from `from` to `to`; other kinds fill the box. One undo step.
+    pub fn draw_shape(
+        &mut self,
+        page: u32,
+        kind: ShapeKind,
+        from: (f64, f64),
+        to: (f64, f64),
+    ) -> Result<ObjectBox, EngineError> {
+        let anchor = match self.hit_test(page, from.0, from.1)? {
+            Hit::Editable(p @ Pos::Body { .. }) => p,
+            _ => match self
+                .core
+                .page_body_range_native(page as usize)
+                .map_err(err)?
+            {
+                Some((section, (para, offset), _, _)) => Pos::Body {
+                    section,
+                    para,
+                    offset,
+                },
+                None => return Err(EngineError("이 쪽에는 도형을 붙일 문단이 없습니다".into())),
+            },
+        };
+        let Pos::Body {
+            section,
+            para,
+            offset,
+        } = anchor
+        else {
+            unreachable!()
+        };
+        let hu = |px: f64| (px.max(0.0) * HWPUNIT_PER_PX).round() as u32;
+        let (x0, y0) = (from.0.min(to.0), from.1.min(to.1));
+        let (w, h) = ((to.0 - from.0).abs(), (to.1 - from.1).abs());
+        let line = kind == ShapeKind::Line;
+        // a level or upright line is 1 HWPUNIT thick, as insert_shape makes it
+        let (wu, hu_) = (hu(w).max(line as u32), hu(h).max(line as u32));
+        if wu == 0 || hu_ == 0 {
+            return Err(EngineError("도형이 너무 작습니다".into()));
+        }
+        let outline = kind.outline();
+        let points: Vec<rhwp::model::Point> = outline
+            .iter()
+            .flatten()
+            .map(|&(x, y)| rhwp::model::Point {
+                x: (x * wu as f64).round() as i32,
+                y: (y * hu_ as f64).round() as i32,
+            })
+            .collect();
+        let name = match kind {
+            _ if outline.is_some() => "polygon",
+            ShapeKind::Ellipse => "ellipse",
+            ShapeKind::Line => "line",
+            ShapeKind::TextBox => "textbox",
+            _ => "rectangle",
+        };
+        // a line drawn up-right or down-left is the box's other diagonal
+        let flip = line && ((to.0 < from.0) != (to.1 < from.1));
+        self.new_text_box |= kind == ShapeKind::TextBox;
+        let control = self.mutate(Step::Other, anchor, |core| {
+            let r = core
+                .create_shape_control_native(
+                    section,
+                    para,
+                    offset,
+                    wu,
+                    hu_,
+                    hu(x0),
+                    hu(y0),
+                    false,
+                    "InFrontOfText",
+                    name,
+                    false,
+                    flip,
+                    &points,
+                )
+                .map_err(err)?;
+            let v = json(&r)?;
+            let (p, c) = (u(&v, "paraIdx")?, u(&v, "controlIdx")?);
+            if kind == ShapeKind::RoundRect {
+                // [미검증] Hwp's 둥근 모양 is 곡률 20 %
+                core.set_shape_properties_native(section, p, c, r#"{"roundRate":20}"#)
+                    .map_err(err)?;
+            }
+            Ok((p, c))
+        })?;
+        let pos = Pos::Body {
+            section,
+            para: control.0,
+            offset: 0,
+        };
+        (0..self.page_count())
+            .flat_map(|p| self.objects_on_page(p))
+            .find(|o| o.pos == pos && o.control == control.1)
+            .ok_or_else(|| EngineError("그린 도형을 찾지 못했습니다".into()))
+    }
+
     /// Hwp's 도형 and 글상자: put a `kind` shape `width_mm` × `height_mm` at `pos` in body
-    /// text, treated as a character (글자처럼 취급) so it flows with the text — this
-    /// version cannot move floating objects yet. A 글상자 gets `text` (lines become
-    /// paragraphs). Returns its position (see [`Self::insert_picture`]).
+    /// text, treated as a character (글자처럼 취급) so it flows with the text. A 글상자
+    /// gets `text` (lines become paragraphs). Returns its position (see
+    /// [`Self::insert_picture`]).
     pub fn insert_shape(
         &mut self,
         pos: Pos,
@@ -2247,11 +3408,12 @@ impl Document {
             return Err(EngineError("도형 크기가 0입니다".into()));
         }
         let name = match kind {
-            ShapeKind::Rectangle => "rectangle",
             ShapeKind::Ellipse => "ellipse",
             ShapeKind::Line => "line",
             ShapeKind::TextBox => "textbox",
+            _ => "rectangle",
         };
+        self.new_text_box |= kind == ShapeKind::TextBox;
         self.mutate(Step::Other, pos, |core| {
             let r = core
                 .create_shape_control_native(
@@ -2315,6 +3477,471 @@ impl Document {
                 .map(|(i, _)| i)
                 .collect()
         })
+    }
+
+    /// 그림·도형 (직선·묶음 포함) in body text, and 그림 in table cells and 글상자, drawn on
+    /// `page`, bottom first (as drawn). Other objects in cells, 머리말/꼬리말 and notes are
+    /// not listed.
+    pub fn objects_on_page(&self, page: u32) -> Vec<ObjectBox> {
+        use rhwp::model::control::Control;
+        let Some(v) = self
+            .core
+            .get_page_control_layout_native(page)
+            .ok()
+            .and_then(|s| json(&s).ok())
+        else {
+            return Vec::new();
+        };
+        let f = |c: &Value, k: &str| c.get(k).and_then(Value::as_f64).unwrap_or(0.0);
+        let mut out: Vec<(i64, i64, ObjectBox)> = v
+            .get("controls")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter(|c| {
+                matches!(
+                    c.get("type").and_then(Value::as_str),
+                    Some("image" | "shape" | "line" | "group")
+                ) && ["noteRef", "headerFooter", "missing"]
+                    .iter()
+                    .all(|k| c.get(*k).is_none())
+                    // in a cell or 글상자: only 그림
+                    && (c.get("cellPath").is_none() && c.get("cellIdx").is_none()
+                        || c.get("type").and_then(Value::as_str) == Some("image"))
+            })
+            .filter_map(|c| {
+                let section = u(c, "secIdx").ok()?;
+                let pos = match c.get("cellPath").and_then(Value::as_array) {
+                    None if c.get("cellIdx").is_some() => return None,
+                    None => Pos::Body {
+                        section,
+                        para: u(c, "paraIdx").ok()?,
+                        offset: 0,
+                    },
+                    Some(path) => {
+                        let steps: Option<Vec<(usize, usize, usize)>> = path
+                            .iter()
+                            .map(|e| {
+                                Some((
+                                    u(e, "controlIndex").ok()?,
+                                    u(e, "cellIndex").ok()?,
+                                    u(e, "cellParaIndex").ok()?,
+                                ))
+                            })
+                            .collect();
+                        let steps = steps?;
+                        let parent_para = u(c, "parentParaIdx").ok()?;
+                        match steps[..] {
+                            [(control, cell, cell_para)] => Pos::Cell {
+                                section,
+                                parent_para,
+                                control,
+                                cell,
+                                cell_para,
+                                offset: 0,
+                            },
+                            _ => Pos::Nested {
+                                section,
+                                parent_para,
+                                path: CellPath::new(&steps)?,
+                                offset: 0,
+                            },
+                        }
+                    }
+                };
+                let control = u(c, "controlIdx").ok()?;
+                let ctrl = self.paragraph(pos)?.controls.get(control)?;
+                let (picture, common) = match ctrl {
+                    Control::Picture(p) => (true, &p.common),
+                    Control::Shape(s) => (false, s.common()),
+                    _ => return None,
+                };
+                let key = |k: &str| c.get(k).and_then(Value::as_i64).unwrap_or(0);
+                Some((
+                    key("plane"),
+                    key("zOrder"),
+                    ObjectBox {
+                        pos,
+                        control,
+                        picture,
+                        line: c.get("type").and_then(Value::as_str) == Some("line"),
+                        inline: common.treat_as_char,
+                        size_protect: common.size_protect,
+                        behind_text: c.get("wrap").and_then(Value::as_str) == Some("behindText"),
+                        rect: (f(c, "x"), f(c, "y"), f(c, "w"), f(c, "h")),
+                    },
+                ))
+            })
+            .collect();
+        out.sort_by_key(|(plane, z, _)| (*plane, *z));
+        out.into_iter().map(|(_, _, b)| b).collect()
+    }
+
+    /// The topmost [`Self::objects_on_page`] entry under the point (page px). A thin
+    /// object (직선) is caught within `slop` px of its box.
+    pub fn object_at_point(&self, page: u32, x: f64, y: f64, slop: f64) -> Option<ObjectBox> {
+        self.objects_on_page(page).into_iter().rev().find(|b| {
+            let (bx, by, bw, bh) = b.rect;
+            let s = if b.line || bw < 2.0 * slop || bh < 2.0 * slop {
+                slop
+            } else {
+                0.0
+            };
+            x >= bx - s && x <= bx + bw + s && y >= by - s && y <= by + bh + s
+        })
+    }
+
+    /// Move and/or resize the object `o` so it is drawn at `to` (x, y, w, h in page px)
+    /// instead of `o.rect`, as one undo step. Its 기준 (쪽·문단 …) and 정렬 stay; only the
+    /// offsets and size change. An object treated as a character only changes size.
+    /// Refused for 크기 고정 when the size changes.
+    pub fn set_object_rect(
+        &mut self,
+        o: &ObjectBox,
+        to: (f64, f64, f64, f64),
+    ) -> Result<(), EngineError> {
+        let v = self.object_props_json(o)?;
+        let num = |k: &str| v.get(k).and_then(Value::as_i64).unwrap_or(0);
+        let text = |k: &str| v.get(k).and_then(Value::as_str).unwrap_or("").to_string();
+        let (w0, h0) = (num("width") as f64, num("height") as f64);
+        let (ox, oy, ow, oh) = o.rect;
+        let (nx, ny, nw, nh) = (to.0, to.1, to.2.max(1.0), to.3.max(1.0));
+        // a straight line is 0 (or 1 HWPUNIT) thick: keep that side as it is
+        let scale = |stored: f64, new: f64, old: f64| {
+            if old < 1.0 {
+                stored
+            } else {
+                (stored * new / old).round().max(1.0)
+            }
+        };
+        let (w1, h1) = (scale(w0, nw, ow), scale(h0, nh, oh));
+        let resized = w1 != w0 || h1 != h0;
+        if resized && o.size_protect {
+            return Err(EngineError("크기 고정된 개체입니다".into()));
+        }
+        // stored offsets are signed; how they place the object depends on the 정렬
+        let shift = |off: i64, align: &str, d: f64, grow: f64| -> i64 {
+            let d = match align {
+                "Right" | "Bottom" | "Outside" => -(d + grow),
+                "Center" => d + grow / 2.0,
+                _ => d,
+            };
+            off + (d * HWPUNIT_PER_PX).round() as i64
+        };
+        let as_i32 = |k: &str| num(k) as u32 as i32 as i64;
+        let mut set = serde_json::Map::new();
+        if resized {
+            set.insert("width".into(), (w1 as u32).into());
+            set.insert("height".into(), (h1 as u32).into());
+        }
+        if !o.inline {
+            let (dw, dh) = ((w1 - w0) / HWPUNIT_PER_PX, (h1 - h0) / HWPUNIT_PER_PX);
+            let hx = shift(as_i32("horzOffset"), &text("horzAlign"), nx - ox, dw);
+            let vy = shift(as_i32("vertOffset"), &text("vertAlign"), ny - oy, dh);
+            set.insert("horzOffset".into(), (hx as i32 as u32).into());
+            set.insert("vertOffset".into(), (vy as i32 as u32).into());
+        }
+        if set.is_empty() {
+            return Ok(());
+        }
+        let body = Value::Object(set).to_string();
+        let o = *o;
+        self.mutate(Step::Other, o.pos, |core| {
+            set_object_props_in(core, &o, &body)
+        })
+    }
+
+    /// 글자처럼 취급 on or off for the object `control` in the body paragraph at `pos`.
+    pub fn set_object_inline(
+        &mut self,
+        pos: Pos,
+        control: usize,
+        inline: bool,
+    ) -> Result<(), EngineError> {
+        use rhwp::model::control::Control;
+        let Pos::Body { section, para, .. } = pos else {
+            return Err(EngineError("본문의 개체만 바꿀 수 있습니다".into()));
+        };
+        let picture = matches!(
+            self.paragraph(pos).and_then(|p| p.controls.get(control)),
+            Some(Control::Picture(_))
+        );
+        let body = serde_json::json!({ "treatAsChar": inline }).to_string();
+        self.mutate(Step::Other, pos, |core| {
+            if picture {
+                core.set_picture_properties_native(section, para, control, &body)
+            } else {
+                core.set_shape_properties_native(section, para, control, &body)
+            }
+            .map(drop)
+            .map_err(err)
+        })
+    }
+
+    /// 개체 속성 of the object `o` (see [`ObjectProps`]).
+    pub fn object_props(&self, o: &ObjectBox) -> Result<ObjectProps, EngineError> {
+        let v = self.object_props_json(o)?;
+        let num = |k: &str| v.get(k).and_then(Value::as_i64).unwrap_or(0);
+        let signed = |k: &str| num(k) as u32 as i32 as f64 / HU_PER_MM;
+        let mm = |k: &str| num(k) as f64 / HU_PER_MM;
+        let flag = |k: &str| v.get(k).and_then(Value::as_bool).unwrap_or(false);
+        let text = |k: &str| v.get(k).and_then(Value::as_str).unwrap_or("").to_string();
+        let shape = !o.picture && v.get("borderAttr").is_some();
+        let solid = text("fillType") == "solid" && (num("fillBgColor") as u32) >> 24 == 0;
+        Ok(ObjectProps {
+            width_mm: mm("width"),
+            height_mm: mm("height"),
+            size_protect: flag("sizeProtect"),
+            inline: flag("treatAsChar"),
+            wrap: text("textWrap"),
+            horz_rel: text("horzRelTo"),
+            horz_align: text("horzAlign"),
+            horz_mm: signed("horzOffset"),
+            vert_rel: text("vertRelTo"),
+            vert_align: text("vertAlign"),
+            vert_mm: signed("vertOffset"),
+            restrict_in_page: flag("restrictInPage"),
+            allow_overlap: flag("allowOverlap"),
+            margin_mm: [
+                mm("outerMarginLeft"),
+                mm("outerMarginRight"),
+                mm("outerMarginTop"),
+                mm("outerMarginBottom"),
+            ],
+            line: shape.then(|| ShapeLine {
+                kind: num("lineType") as u32,
+                width_mm: mm("borderWidth"),
+                color: colorref_hex(num("borderColor") as u32),
+            }),
+            fill: (shape && !o.line)
+                .then(|| solid.then(|| colorref_hex(num("fillBgColor") as u32))),
+            round_rate: v.get("roundRate").map(|_| num("roundRate") as u8),
+            text_box: v.get("tbVerticalAlign").map(|_| {
+                (
+                    [
+                        mm("tbMarginLeft"),
+                        mm("tbMarginRight"),
+                        mm("tbMarginTop"),
+                        mm("tbMarginBottom"),
+                    ],
+                    text("tbVerticalAlign"),
+                )
+            }),
+            picture: o.picture.then(|| PictureLook {
+                effect: text("effect"),
+                brightness: num("brightness") as i8,
+                contrast: num("contrast") as i8,
+                horz_flip: flag("horzFlip"),
+                vert_flip: flag("vertFlip"),
+            }),
+        })
+    }
+
+    /// Hwp's 그림 바꾸기: draw `bytes` (a `ext` image of `px` pixels) in the 그림 `o`
+    /// instead, keeping its frame — size, place, 배치, 효과 — as one undo step. The whole
+    /// new image is shown (자르기 is reset). The old image data stays in the file.
+    pub fn replace_picture(
+        &mut self,
+        o: &ObjectBox,
+        bytes: &[u8],
+        ext: &str,
+        px: (u32, u32),
+    ) -> Result<(), EngineError> {
+        if !o.picture {
+            return Err(EngineError("그림이 아닙니다".into()));
+        }
+        let (section, para, path) = object_place(o);
+        let steps = path.map_or(vec![], |p| p.steps());
+        let control = o.control;
+        self.mutate(Step::Other, o.pos, |core| {
+            core.assign_picture_image_native(section, para, &steps, control, bytes, px.0, px.1, ext)
+                .map(drop)
+                .map_err(err)
+        })
+    }
+
+    /// Set 개체 속성 of the object `o`, as one undo step. Only what differs from the
+    /// object's current properties is written, so anything the dialog does not show
+    /// (그러데이션, 그림자, 화살표 …) stays as it was.
+    pub fn set_object_props(&mut self, o: &ObjectBox, p: &ObjectProps) -> Result<(), EngineError> {
+        let old = Self::props_fields(&self.object_props(o)?);
+        let new = Self::props_fields(p);
+        let mut set: serde_json::Map<String, Value> = new
+            .into_iter()
+            .filter(|(k, v)| old.get(k) != Some(v))
+            .collect();
+        if set.is_empty() {
+            return Ok(());
+        }
+        if set.contains_key("width") || set.contains_key("height") {
+            // rhwp's setter wants both to rescale the drawing
+            for k in ["width", "height"] {
+                set.entry(k)
+                    .or_insert_with(|| Self::props_fields(p)[k].clone());
+            }
+        }
+        let body = Value::Object(set).to_string();
+        let o = *o;
+        self.mutate(Step::Other, o.pos, |core| {
+            set_object_props_in(core, &o, &body)
+        })
+    }
+
+    /// 순서 of the object `o` among the 그림·도형 of its 구역 (본문과의 배치 decides
+    /// the layer first: 글 뒤로 stays behind the text). One undo step; an error, and no
+    /// step, when it is already there.
+    pub fn set_object_z(&mut self, o: &ObjectBox, z: ZOrder) -> Result<(), EngineError> {
+        let Pos::Body { section, para, .. } = o.pos else {
+            return Err(EngineError("본문의 개체만 바꿀 수 있습니다".into()));
+        };
+        let op = match z {
+            ZOrder::Front => "front",
+            ZOrder::Back => "back",
+            ZOrder::Forward => "forward",
+            ZOrder::Backward => "backward",
+        };
+        let control = o.control;
+        self.mutate(Step::Other, o.pos, |core| {
+            let r = core
+                .change_shape_z_order_native(section, para, control, op)
+                .map_err(err)?;
+            if json(&r)?.get("moves").is_none() {
+                return Err(EngineError(
+                    match z {
+                        ZOrder::Front | ZOrder::Forward => "이미 맨 앞입니다",
+                        ZOrder::Back | ZOrder::Backward => "이미 맨 뒤입니다",
+                    }
+                    .into(),
+                ));
+            }
+            Ok(())
+        })
+    }
+
+    /// Hwp's 도형 안에 글자 넣기: give the 도형 `o` an empty 글상자 (세로 가운데) unless it
+    /// has one, and return where to type in it. Not for 그림 or 직선.
+    pub fn put_text_in_shape(&mut self, o: &ObjectBox) -> Result<Pos, EngineError> {
+        let Pos::Body { section, para, .. } = o.pos else {
+            return Err(EngineError("본문의 도형만 됩니다".into()));
+        };
+        if o.picture || o.line {
+            return Err(EngineError(
+                "그림이나 선에는 글자를 넣을 수 없습니다".into(),
+            ));
+        }
+        let at = Pos::Cell {
+            section,
+            parent_para: para,
+            control: o.control,
+            cell: 0,
+            cell_para: 0,
+            offset: 0,
+        };
+        if self.object_props(o)?.text_box.is_some() {
+            return Ok(at);
+        }
+        let control = o.control;
+        self.mutate(Step::Other, o.pos, |core| {
+            let r = core
+                .attach_shape_text_box_native(section, para, control)
+                .map_err(err)?;
+            if json(&r)?.get("ok").and_then(Value::as_bool) != Some(true) {
+                return Err(EngineError("글자를 넣을 수 없는 개체입니다".into()));
+            }
+            Ok(())
+        })?;
+        // saved like a 글상자 (see `has_new_text_box`)
+        self.new_text_box = true;
+        Ok(at)
+    }
+
+    fn object_props_json(&self, o: &ObjectBox) -> Result<Value, EngineError> {
+        let (section, para, path) = object_place(o);
+        let s = match (path, o.picture) {
+            (None, true) => self
+                .core
+                .get_picture_properties_native(section, para, o.control),
+            (None, false) => self
+                .core
+                .get_shape_properties_native(section, para, o.control),
+            (Some(path), true) => self.core.get_cell_picture_properties_by_path_native(
+                section,
+                para,
+                &path.json(),
+                o.control,
+            ),
+            (Some(path), false) => self.core.get_cell_shape_properties_by_path_native(
+                section,
+                para,
+                &path.json(),
+                o.control,
+            ),
+        }
+        .map_err(err)?;
+        json(&s)
+    }
+
+    /// `p` as rhwp's property JSON fields (HWPUNIT, COLORREF).
+    fn props_fields(p: &ObjectProps) -> serde_json::Map<String, Value> {
+        let hu = |mm: f64| (mm.max(0.0) * HU_PER_MM).round() as u32;
+        let signed = |mm: f64| ((mm * HU_PER_MM).round() as i32) as u32;
+        let mut m = serde_json::Map::new();
+        let mut put = |k: &str, v: Value| {
+            m.insert(k.into(), v);
+        };
+        put("width", hu(p.width_mm).max(1).into());
+        put("height", hu(p.height_mm).max(1).into());
+        put("sizeProtect", p.size_protect.into());
+        put("treatAsChar", p.inline.into());
+        put("textWrap", p.wrap.clone().into());
+        put("horzRelTo", p.horz_rel.clone().into());
+        put("horzAlign", p.horz_align.clone().into());
+        put("horzOffset", signed(p.horz_mm).into());
+        put("vertRelTo", p.vert_rel.clone().into());
+        put("vertAlign", p.vert_align.clone().into());
+        put("vertOffset", signed(p.vert_mm).into());
+        put("restrictInPage", p.restrict_in_page.into());
+        put("allowOverlap", p.allow_overlap.into());
+        for (k, v) in ["Left", "Right", "Top", "Bottom"].iter().zip(p.margin_mm) {
+            put(&format!("outerMargin{k}"), hu(v).into());
+        }
+        if let Some(l) = &p.line {
+            put("lineType", l.kind.into());
+            put("borderWidth", hu(l.width_mm).into());
+            if let Some(c) = hex_colorref(&l.color) {
+                put("borderColor", c.into());
+            }
+        }
+        if let Some(f) = &p.fill {
+            match f.as_deref().and_then(hex_colorref) {
+                Some(c) => {
+                    put("fillType", "solid".into());
+                    put("fillBgColor", c.into());
+                }
+                // 없음: rhwp draws a 단색 whose COLORREF has a high byte as transparent
+                None => {
+                    put("fillType", "none".into());
+                    put("fillBgColor", (-1).into());
+                }
+            }
+        }
+        if let Some(r) = p.round_rate {
+            put("roundRate", r.into());
+        }
+        if let Some((mg, va)) = &p.text_box {
+            for (k, v) in ["Left", "Right", "Top", "Bottom"].iter().zip(mg) {
+                put(&format!("tbMargin{k}"), hu(*v).into());
+            }
+            put("tbVerticalAlign", va.clone().into());
+        }
+        if let Some(l) = &p.picture {
+            put("effect", l.effect.clone().into());
+            put("brightness", l.brightness.into());
+            put("contrast", l.contrast.into());
+            put("horzFlip", l.horz_flip.into());
+            put("vertFlip", l.vert_flip.into());
+        }
+        m
     }
 
     /// The equation drawn under the point (page px), for double-click editing: the caret
@@ -2450,6 +4077,7 @@ impl Document {
                     control,
                     &props,
                 ),
+                Pos::Nested { .. } => return Err(NESTED_UNSUPPORTED()),
             }
             .map(drop)
             .map_err(err)
@@ -2575,7 +4203,7 @@ impl Document {
         let section = section_of(caret);
         let here = match caret {
             Pos::Body { para, .. } => para,
-            Pos::Cell { parent_para, .. } => parent_para,
+            Pos::Cell { parent_para, .. } | Pos::Nested { parent_para, .. } => parent_para,
         };
         let existing = self.core.document().sections.get(section).and_then(|s| {
             s.paragraphs.iter().position(|p| {
@@ -2604,7 +4232,7 @@ impl Document {
         let section = section_of(caret);
         let para = match caret {
             Pos::Body { para, .. } => para,
-            Pos::Cell { parent_para, .. } => parent_para,
+            Pos::Cell { parent_para, .. } | Pos::Nested { parent_para, .. } => parent_para,
         };
         let existing = self
             .core
@@ -2638,6 +4266,11 @@ impl Document {
                 .paragraphs
                 .get(para)?,
             Pos::Cell {
+                section,
+                parent_para,
+                ..
+            }
+            | Pos::Nested {
                 section,
                 parent_para,
                 ..
@@ -2681,9 +4314,10 @@ impl Document {
     }
 
     /// Insert an image file's bytes at `pos` as a picture `width_mm` wide, keeping its
-    /// aspect ratio; `px` is the image's size in pixels. Returns its position: an inline
-    /// object takes no text offset, so text typed after it goes through
-    /// [`Self::insert_text_after_object`].
+    /// aspect ratio; `px` is the image's size in pixels. In body text it floats (어울림,
+    /// 종이 기준) with its top-left at the caret, as rhwp makes it; in a cell (or 글상자) it
+    /// goes in that paragraph, floating from its top-left (문단 기준), and a table cell grows
+    /// to hold it. Returns `pos`.
     pub fn insert_picture(
         &mut self,
         pos: Pos,
@@ -2716,12 +4350,33 @@ impl Document {
                 offset,
                 vec![(control, cell, cell_para)],
             ),
+            Pos::Nested {
+                section,
+                parent_para,
+                path,
+                offset,
+            } => (section, parent_para, offset, path.steps()),
         };
         let ext = extension.to_ascii_lowercase();
+        // rhwp puts a new body picture floating (어울림, 종이 기준) at the given paper
+        // offset, (0, 0) when none: put it where the caret is
+        let (ox, oy) = match (pos, self.caret_rect(pos)) {
+            (Pos::Body { .. }, Ok(r)) => (
+                Some((r.x * HWPUNIT_PER_PX).round() as i32),
+                Some((r.y * HWPUNIT_PER_PX).round() as i32),
+            ),
+            _ => (None, None),
+        };
         self.mutate(Step::Other, pos, |core| {
-            core.insert_picture_native(
-                section, para, offset, &path, bytes, w, h, px.0, px.1, &ext, "", None, None,
-            )
+            if path.is_empty() {
+                core.insert_picture_native(
+                    section, para, offset, &path, bytes, w, h, px.0, px.1, &ext, "", ox, oy,
+                )
+            } else {
+                core.insert_picture_in_cell_native(
+                    section, para, offset, &path, bytes, w, h, px.0, px.1, &ext,
+                )
+            }
             .map(|_| ())
             .map_err(err)
         })?;
@@ -2929,6 +4584,16 @@ impl Document {
                 section,
                 para: parent_para,
                 cell_path: vec![(control, cell, cell_para)],
+            },
+            Pos::Nested {
+                section,
+                parent_para,
+                path,
+                ..
+            } => rhwp::document_core::hyperlink::HyperlinkTarget {
+                section,
+                para: parent_para,
+                cell_path: path.steps(),
             },
         };
         if para_of(r.start) != para_of(r.end) || r.start.offset() == r.end.offset() {
@@ -3433,7 +5098,78 @@ impl Document {
                 mm(t.padding.top),
                 mm(t.padding.bottom),
             ],
+            treat_as_char: t.common.treat_as_char,
         })
+    }
+
+    /// 캡션 넣기: Hwp's 「표 N」 caption below the table holding `at` (rhwp numbers it).
+    /// Returns the caret at the end of the caption text, ready to type after the number.
+    pub fn insert_table_caption(&mut self, at: Pos) -> Result<Pos, EngineError> {
+        let Pos::Cell {
+            section,
+            parent_para,
+            control,
+            ..
+        } = at
+        else {
+            return Err(EngineError("표 안에 캐럿을 두세요".into()));
+        };
+        if self.table_model(at).is_some_and(|t| t.caption.is_some()) {
+            return Err(EngineError("이미 캡션이 있습니다".into()));
+        }
+        self.mutate(Step::Other, at, |core| {
+            core.set_table_properties_native(
+                section,
+                parent_para,
+                control,
+                r#"{"hasCaption":true}"#,
+            )
+            .map_err(err)
+        })?;
+        let cap = Pos::Cell {
+            section,
+            parent_para,
+            control,
+            cell: CAPTION_CELL,
+            cell_para: 0,
+            offset: 0,
+        };
+        Ok(cap.with_offset(self.para_len(cap)))
+    }
+
+    /// 캡션 지우기 for the table holding `at` (a cell or its caption). Returns the caret
+    /// in the table's first cell.
+    pub fn remove_table_caption(&mut self, at: Pos) -> Result<Pos, EngineError> {
+        let Pos::Cell {
+            section,
+            parent_para,
+            control,
+            ..
+        } = at
+        else {
+            return Err(EngineError("표 안에 캐럿을 두세요".into()));
+        };
+        if !self.table_model(at).is_some_and(|t| t.caption.is_some()) {
+            return Err(EngineError("캡션이 없습니다".into()));
+        }
+        let first = Pos::Cell {
+            section,
+            parent_para,
+            control,
+            cell: 0,
+            cell_para: 0,
+            offset: 0,
+        };
+        self.mutate(Step::Other, first, |core| {
+            core.set_table_properties_native(
+                section,
+                parent_para,
+                control,
+                r#"{"hasCaption":false}"#,
+            )
+            .map_err(err)
+        })?;
+        Ok(first)
     }
 
     pub fn set_table_props(&mut self, at: Pos, p: &TableProps) -> Result<(), EngineError> {
@@ -3454,6 +5190,7 @@ impl Document {
             "paddingRight": hu(p.margins_mm[1]),
             "paddingTop": hu(p.margins_mm[2]),
             "paddingBottom": hu(p.margins_mm[3]),
+            "treatAsChar": p.treat_as_char,
         })
         .to_string();
         self.mutate(Step::Other, at, |core| {
@@ -3701,6 +5438,23 @@ impl Document {
         } else {
             let row = info.row + info.row_span.max(1) - 1;
             let col = info.col;
+            // a row stored shorter than its text (rhwp's new tables) is drawn at the text
+            // height: growing it starts from there, so each step shows
+            let steps = if steps > 0 {
+                let page = self.caret_rect(pos).map(|r| r.page).unwrap_or(0);
+                let drawn = self
+                    .cell_boxes(pos, page)
+                    .iter()
+                    .find(|b| b.row == row && b.row_span <= 1)
+                    .map_or(0.0, |b| b.h * HWPUNIT_PER_PX);
+                let stored = self
+                    .table(pos)
+                    .and_then(|t| t.get_raw_row_heights().get(row as usize).copied())
+                    .unwrap_or(0) as f64;
+                steps + ((drawn - stored) / RESIZE_STEP_HWPUNIT).ceil().max(0.0) as i32
+            } else {
+                steps
+            };
             self.mutate(Step::Other, pos, |core| {
                 for _ in 0..steps.unsigned_abs() {
                     let r = core
@@ -3865,18 +5619,17 @@ impl Document {
         let info = self
             .cell_info(pos)
             .ok_or_else(|| EngineError("표 셀을 찾을 수 없습니다".into()))?;
-        if self
-            .table(pos)
-            .is_some_and(|t| t.cells.iter().any(|c| c.row_span > 1 || c.col_span > 1))
-        {
-            return Err(EngineError(
-                "합쳐진 셀이 있는 표는 줄 높이를 아직 바꿀 수 없습니다".into(),
-            ));
-        }
         let page = self.caret_rect(pos).map(|r| r.page).unwrap_or(0);
         let boxes = self.cell_boxes(pos, page);
+        // a row's height from its one-row cells; a row covered only by merged cells
+        // keeps its height (patch 0018 resizes merged cells with the rows they cover)
         let heights: Vec<(u16, f64)> = (0..info.rows)
-            .filter_map(|r| boxes.iter().find(|b| b.row == r).map(|b| (r, b.h)))
+            .filter_map(|r| {
+                boxes
+                    .iter()
+                    .find(|b| b.row == r && b.row_span <= 1)
+                    .map(|b| (r, b.h))
+            })
             .collect();
         if heights.is_empty() {
             return Ok(pos);
@@ -3919,6 +5672,49 @@ impl Document {
             })?;
         }
         Ok(self.cell_at(pos, info.row, info.col).unwrap_or(pos))
+    }
+
+    /// 표 붙이기: join the next table (only empty paragraphs between) to the end of
+    /// the table at `pos`. The caret stays where it was.
+    pub fn join_next_table(&mut self, pos: Pos) -> Result<Pos, EngineError> {
+        let Pos::Cell {
+            section,
+            parent_para,
+            control,
+            ..
+        } = pos
+        else {
+            return Err(EngineError("캐럿을 표 안에 두세요".into()));
+        };
+        self.mutate(Step::Other, pos, |core| {
+            core.merge_table_with_next_native(section, parent_para, control)
+                .map_err(err)
+        })?;
+        self.sync_table_flow(pos);
+        Ok(pos)
+    }
+
+    /// Set the text of several ranges (each within one cell) in one undo step; the
+    /// replaced text takes the format at the start of its range.
+    pub fn set_texts(&mut self, edits: &[(Range, String)]) -> Result<(), EngineError> {
+        let Some(first) = edits.first() else {
+            return Ok(());
+        };
+        let caret = first.0.start;
+        self.mutate(Step::Other, caret, |core| {
+            // last first, so earlier ranges keep their positions
+            for (r, text) in edits.iter().rev() {
+                if !r.is_empty() {
+                    Self::delete_range_in(core, *r)?;
+                }
+                if !text.is_empty() {
+                    insert_in(core, r.start, text)?;
+                }
+            }
+            Ok(())
+        })?;
+        self.sync_table_flow(caret);
+        Ok(())
     }
 
     /// Copy the whole table at `pos` (a cell position) to the internal clipboard.
@@ -3987,6 +5783,132 @@ impl Document {
     }
 
     /// Remove the whole table; the caret goes to the paragraph that held it.
+    /// 표 나누기: split the table of `pos` so its row becomes the first row of a new
+    /// table below (Hwp keeps one empty paragraph between them). Returns the caret in
+    /// the new table's first cell.
+    pub fn split_table(&mut self, pos: Pos) -> Result<Pos, EngineError> {
+        let (
+            Pos::Cell {
+                section,
+                parent_para,
+                control,
+                ..
+            },
+            Some(info),
+        ) = (pos, self.cell_info(pos))
+        else {
+            return Err(EngineError("캐럿을 표 안에 두세요".into()));
+        };
+        self.mutate(Step::Other, pos, |core| {
+            core.split_table_native(section, parent_para, control, info.row)
+                .map_err(err)
+        })?;
+        let back = parent_para + 2;
+        let control = self.core.document().sections[section]
+            .paragraphs
+            .get(back)
+            .and_then(|p| {
+                p.controls
+                    .iter()
+                    .position(|c| matches!(c, rhwp::model::control::Control::Table(_)))
+            })
+            .ok_or_else(|| EngineError("나뉜 표를 찾지 못했습니다".into()))?;
+        let at = Pos::Cell {
+            section,
+            parent_para: back,
+            control,
+            cell: 0,
+            cell_para: 0,
+            offset: 0,
+        };
+        self.sync_table_flow(at);
+        Ok(at)
+    }
+
+    /// Every chart in the document, in document order (rhwp's chart numbering).
+    pub fn charts(&self) -> Vec<ChartData> {
+        let n = self
+            .core
+            .list_charts_native()
+            .ok()
+            .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+            .and_then(|v| v.as_array().map(Vec::len))
+            .unwrap_or(0);
+        (0..n)
+            .filter_map(|i| {
+                let v: Value =
+                    serde_json::from_str(&self.core.get_chart_data_by_index_native(i).ok()?)
+                        .ok()?;
+                let strs = |v: &Value| -> Vec<String> {
+                    v.as_array()
+                        .map(|a| {
+                            a.iter()
+                                .map(|x| x.as_str().unwrap_or_default().to_owned())
+                                .collect()
+                        })
+                        .unwrap_or_default()
+                };
+                Some(ChartData {
+                    index: i,
+                    ok: v.get("ok").and_then(Value::as_bool) == Some(true),
+                    plot: v
+                        .get("plot")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_owned(),
+                    labels: strs(&v["labels"]),
+                    series: v["series"]
+                        .as_array()
+                        .map(|a| {
+                            a.iter()
+                                .map(|s| {
+                                    (
+                                        s["name"].as_str().unwrap_or("").to_owned(),
+                                        strs(&s["values"]),
+                                    )
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default(),
+                })
+            })
+            .collect()
+    }
+
+    /// Replace a chart's numbers (same rows and series; one undo step). rhwp writes
+    /// both of the chart's stored copies or refuses without writing.
+    pub fn set_chart_values(
+        &mut self,
+        index: usize,
+        values: &[Vec<String>],
+    ) -> Result<(), EngineError> {
+        let caret = Pos::Body {
+            section: 0,
+            para: 0,
+            offset: 0,
+        };
+        let edits = serde_json::json!({
+            "series": values.iter().map(|v| serde_json::json!({ "values": v })).collect::<Vec<_>>(),
+        })
+        .to_string();
+        self.mutate(Step::Other, caret, |core| {
+            let r = core
+                .set_chart_data_by_index_native(index, &edits)
+                .map_err(err)?;
+            let v: Value = serde_json::from_str(&r).unwrap_or_default();
+            if v.get("ok").and_then(Value::as_bool) == Some(true) {
+                Ok(())
+            } else {
+                let why = v
+                    .get("message")
+                    .or_else(|| v.get("error"))
+                    .map(|m| m.to_string())
+                    .unwrap_or(r);
+                Err(EngineError(format!("차트를 바꿀 수 없습니다: {why}")))
+            }
+        })
+    }
+
     pub fn delete_table(&mut self, pos: Pos) -> Result<Pos, EngineError> {
         self.counting_removals(|d| d.remove_table(pos))
     }
@@ -4036,44 +5958,33 @@ impl Document {
 
     /// Every match of `query` in body text and (non-nested) table cells, in document order.
     pub fn find_all(&self, query: &str, case_sensitive: bool) -> Vec<Range> {
-        if query.is_empty() {
-            return Vec::new();
-        }
-        let Ok(s) = self
-            .core
-            .search_all_text_native(query, case_sensitive, true)
-        else {
-            return Vec::new();
+        find_in(&self.core, query, case_sensitive)
+    }
+
+    /// Replace several strings, each everywhere, as one undo step; returns how many
+    /// matches were replaced.
+    pub fn replace_many(&mut self, pairs: &[(String, String)]) -> Result<usize, EngineError> {
+        let caret = match pairs
+            .iter()
+            .find_map(|(q, _)| self.find_all(q, true).first().copied())
+        {
+            Some(r) => r.start,
+            None => return Ok(0),
         };
-        let Ok(Value::Array(hits)) = serde_json::from_str::<Value>(&s) else {
-            return Vec::new();
-        };
-        let n = |v: &Value, k: &str| v.get(k).and_then(Value::as_u64).map(|x| x as usize);
-        hits.iter()
-            .filter(|h| h.get("equationControl").is_none() && h.get("cellPath").is_none())
-            .filter_map(|h| {
-                let (section, offset, len) = (n(h, "sec")?, n(h, "charOffset")?, n(h, "length")?);
-                let start = match h.get("cellContext") {
-                    Some(c) => Pos::Cell {
-                        section,
-                        parent_para: n(c, "parentPara")?,
-                        control: n(c, "ctrlIdx")?,
-                        cell: n(c, "cellIdx")?,
-                        cell_para: n(c, "cellPara")?,
-                        offset,
-                    },
-                    None => Pos::Body {
-                        section,
-                        para: n(h, "para")?,
-                        offset,
-                    },
-                };
-                Some(Range {
-                    start,
-                    end: start.with_offset(offset + len),
-                })
-            })
-            .collect()
+        self.mutate(Step::Other, caret, |core| {
+            let mut n = 0;
+            for (q, with) in pairs {
+                let hits = find_in(core, q, true);
+                for r in hits.iter().rev() {
+                    Self::delete_range_in(core, *r)?;
+                    if !with.is_empty() {
+                        insert_in(core, r.start, with)?;
+                    }
+                }
+                n += hits.len();
+            }
+            Ok(n)
+        })
     }
 
     /// Replace every match as one undo step; returns how many were replaced.
@@ -4153,10 +6064,25 @@ impl Document {
                 cell,
                 ..
             } => (section, Some((parent_para, control, cell))),
+            Pos::Nested { section, .. } => (section, None),
         };
-        let native = self
-            .core
-            .get_selection_rects_native(
+        let native = match r.start {
+            Pos::Nested {
+                section,
+                parent_para,
+                path,
+                ..
+            } => self.core.get_selection_rects_in_cell_by_path_native(
+                section,
+                parent_para,
+                &path.json(),
+                para_of(r.start),
+                r.start.offset(),
+                para_of(r.end),
+                r.end.offset(),
+                None,
+            ),
+            _ => self.core.get_selection_rects_native(
                 section,
                 para_of(r.start),
                 r.start.offset(),
@@ -4164,24 +6090,25 @@ impl Document {
                 r.end.offset(),
                 ctx,
                 None,
-            )
-            .ok()
-            .and_then(|s| json(&s).ok())
-            .and_then(|v| {
-                v.as_array()?
-                    .iter()
-                    .map(|o| {
-                        let f = |k: &str| o.get(k).and_then(Value::as_f64);
-                        Some(SelRect {
-                            page: o.get("pageIndex")?.as_u64()? as u32,
-                            x: f("x")?,
-                            y: f("y")?,
-                            w: f("width")?,
-                            h: f("height")?,
-                        })
+            ),
+        }
+        .ok()
+        .and_then(|s| json(&s).ok())
+        .and_then(|v| {
+            v.as_array()?
+                .iter()
+                .map(|o| {
+                    let f = |k: &str| o.get(k).and_then(Value::as_f64);
+                    Some(SelRect {
+                        page: o.get("pageIndex")?.as_u64()? as u32,
+                        x: f("x")?,
+                        y: f("y")?,
+                        w: f("width")?,
+                        h: f("height")?,
                     })
-                    .collect::<Option<Vec<_>>>()
-            });
+                })
+                .collect::<Option<Vec<_>>>()
+        });
         match native {
             Some(mut rects) => {
                 rects.retain(|r| r.w > 0.0);
@@ -4371,6 +6298,7 @@ fn insert_after_object_in(
             offset,
             text,
         ),
+        Pos::Nested { .. } => return Err(NESTED_UNSUPPORTED()),
     }
     .map(|_| ())
     .map_err(err)
@@ -4399,6 +6327,12 @@ fn insert_in(core: &mut DocumentCore, pos: Pos, text: &str) -> Result<String, En
             offset,
             text,
         ),
+        Pos::Nested {
+            section,
+            parent_para,
+            path,
+            offset,
+        } => core.insert_text_in_cell_by_path(section, parent_para, &path.steps(), offset, text),
     }
     .map_err(err)
 }
@@ -4426,6 +6360,14 @@ fn split_in(core: &mut DocumentCore, pos: Pos) -> Result<Pos, EngineError> {
             offset,
             None,
         ),
+        Pos::Nested {
+            section,
+            parent_para,
+            path,
+            offset,
+        } => {
+            core.split_paragraph_in_cell_by_path(section, parent_para, &path.steps(), offset, None)
+        }
     }
     .map_err(err)?;
     let v = json(&r)?;
@@ -4449,6 +6391,7 @@ fn split_in(core: &mut DocumentCore, pos: Pos) -> Result<Pos, EngineError> {
             cell_para: u(&v, "cellParaIndex")?,
             offset: 0,
         },
+        p @ Pos::Nested { .. } => with_para(p, u(&v, "cellParaIndex")?).with_offset(0),
     })
 }
 
@@ -4521,10 +6464,77 @@ fn apply_char_format_in(
                 e,
                 &props,
             ),
+            Pos::Nested {
+                section,
+                parent_para,
+                path,
+                ..
+            } => core.apply_char_format_in_cell_by_path(
+                section,
+                parent_para,
+                &path.with_para(i).steps(),
+                s,
+                e,
+                &props,
+            ),
         }
         .map_err(err)?;
     }
     Ok(())
+}
+
+/// The body paragraph an object hangs from and, for one in a cell or 글상자, the path to it.
+fn object_place(o: &ObjectBox) -> (usize, usize, Option<CellPath>) {
+    match o.pos {
+        Pos::Body { section, para, .. } => (section, para, None),
+        Pos::Cell {
+            section,
+            parent_para,
+            control,
+            cell,
+            cell_para,
+            ..
+        } => (
+            section,
+            parent_para,
+            CellPath::new(&[(control, cell, cell_para)]),
+        ),
+        Pos::Nested {
+            section,
+            parent_para,
+            path,
+            ..
+        } => (section, parent_para, Some(path)),
+    }
+}
+
+/// Write rhwp property JSON `body` to the object `o`, wherever it is.
+fn set_object_props_in(
+    core: &mut DocumentCore,
+    o: &ObjectBox,
+    body: &str,
+) -> Result<(), EngineError> {
+    let (section, para, path) = object_place(o);
+    match (path, o.picture) {
+        (None, true) => core.set_picture_properties_native(section, para, o.control, body),
+        (None, false) => core.set_shape_properties_native(section, para, o.control, body),
+        (Some(path), true) => core.set_cell_picture_properties_by_path_native(
+            section,
+            para,
+            &path.json(),
+            o.control,
+            body,
+        ),
+        (Some(path), false) => core.set_cell_shape_properties_by_path_native(
+            section,
+            para,
+            &path.json(),
+            o.control,
+            body,
+        ),
+    }
+    .map(drop)
+    .map_err(err)
 }
 
 fn json(s: &str) -> Result<Value, EngineError> {
@@ -4547,6 +6557,17 @@ fn apply_para_props(
             cell,
             ..
         } => core.apply_para_format_in_cell_native(section, parent_para, control, cell, i, props),
+        Pos::Nested {
+            section,
+            parent_para,
+            path,
+            ..
+        } => core.apply_para_format_in_cell_by_path(
+            section,
+            parent_para,
+            &path.with_para(i).steps(),
+            props,
+        ),
     }
     .map_err(err)?;
     sync_head_tag(core, at, i);
@@ -4568,6 +6589,7 @@ fn apply_style_at(
             cell,
             ..
         } => core.apply_cell_style_native(section, parent_para, control, cell, i, style),
+        Pos::Nested { .. } => return Err(NESTED_UNSUPPORTED()),
     }
     .map_err(err)?;
     sync_head_tag(core, at, i);
@@ -4588,6 +6610,17 @@ fn para_props_in(core: &mut DocumentCore, r: Range, props: &str) -> Result<(), E
             } => {
                 core.apply_para_format_in_cell_native(section, parent_para, control, cell, i, props)
             }
+            Pos::Nested {
+                section,
+                parent_para,
+                path,
+                ..
+            } => core.apply_para_format_in_cell_by_path(
+                section,
+                parent_para,
+                &path.with_para(i).steps(),
+                props,
+            ),
         }
         .map_err(err)?;
     }
@@ -4599,35 +6632,13 @@ fn para_props_in(core: &mut DocumentCore, r: Range, props: &str) -> Result<(), E
 /// stored line lacks it. rhwp's reflow keeps a line's earlier tag, so setting it here
 /// lasts through later edits.
 fn sync_head_tag(core: &mut DocumentCore, at: Pos, i: usize) {
-    use rhwp::model::control::Control;
     use rhwp::model::paragraph::LineSeg;
     use rhwp::model::style::HeadType;
     let doc = core.document_mut();
     let (info, sections) = (&doc.doc_info, &mut doc.sections);
-    let para = match at {
-        Pos::Body { section, .. } => sections
-            .get_mut(section)
-            .and_then(|s| s.paragraphs.get_mut(i)),
-        Pos::Cell {
-            section,
-            parent_para,
-            control,
-            cell,
-            ..
-        } => {
-            match sections
-                .get_mut(section)
-                .and_then(|s| s.paragraphs.get_mut(parent_para))
-                .and_then(|p| p.controls.get_mut(control))
-            {
-                Some(Control::Table(t)) => {
-                    t.cells.get_mut(cell).and_then(|c| c.paragraphs.get_mut(i))
-                }
-                _ => None,
-            }
-        }
+    let Some(para) = container_paras_mut(sections, at).and_then(|ps| ps.get_mut(i)) else {
+        return;
     };
-    let Some(para) = para else { return };
     let head = info
         .para_shapes
         .get(para.para_shape_id as usize)
@@ -4651,8 +6662,58 @@ fn para_props(core: &DocumentCore, at: Pos, i: usize) -> Result<String, EngineEr
             cell,
             ..
         } => core.get_cell_para_properties_at_native(section, parent_para, control, cell, i),
+        Pos::Nested {
+            section,
+            parent_para,
+            path,
+            ..
+        } => core.get_cell_para_properties_at_by_path(
+            section,
+            parent_para,
+            &path.with_para(i).steps(),
+        ),
     }
     .map_err(err)
+}
+
+/// Mutable paragraphs of the container of `pos` (see `Document::container_paras`).
+fn container_paras_mut(
+    sections: &mut [rhwp::model::document::Section],
+    pos: Pos,
+) -> Option<&mut Vec<rhwp::model::paragraph::Paragraph>> {
+    use rhwp::model::control::Control;
+    let (section, parent_para, steps) = match pos {
+        Pos::Body { section, .. } => return Some(&mut sections.get_mut(section)?.paragraphs),
+        Pos::Cell {
+            section,
+            parent_para,
+            control,
+            cell,
+            ..
+        } => (section, parent_para, vec![(control, cell, 0)]),
+        Pos::Nested {
+            section,
+            parent_para,
+            path,
+            ..
+        } => (section, parent_para, path.steps()),
+    };
+    let mut paras = &mut sections.get_mut(section)?.paragraphs;
+    let mut para = parent_para;
+    for (control, cell, cell_para) in steps {
+        paras = match paras.get_mut(para)?.controls.get_mut(control)? {
+            Control::Table(t) => &mut t.cells.get_mut(cell)?.paragraphs,
+            Control::Shape(s) if cell == 0 => &mut s.drawing_mut()?.text_box.as_mut()?.paragraphs,
+            _ => return None,
+        };
+        para = cell_para;
+    }
+    Some(paras)
+}
+
+#[allow(non_snake_case)]
+fn NESTED_UNSUPPORTED() -> EngineError {
+    EngineError("중첩 표 안에서는 아직 할 수 없는 편집입니다".into())
 }
 
 fn list_state(v: &Value) -> ListState {
@@ -4672,8 +6733,12 @@ fn list_state(v: &Value) -> ListState {
     }
 }
 
+/// A 문단 번호 모양: each level's format (`^n` = the level-n number) and its number
+/// kind (HWP 표 43 code: 0 1,2,3 · 1 ①② · 2 Ⅰ,Ⅱ · 3 ⅰ,ⅱ · 4 A,B · 5 a,b · 8 가,나 …).
+pub type NumberShape = [(&'static str, u8); 7];
+
 /// Hwp's level formats for 개요 and 문단 번호: 1. 가. 1) 가) (1) (가) ①
-const HWP_NUMBER_FORMATS: [(&str, u8); 7] = [
+pub const HWP_NUMBER_FORMATS: NumberShape = [
     ("^1.", 0),
     ("^2.", 8),
     ("^3)", 0),
@@ -4688,21 +6753,33 @@ const HWP_NUMBER_FORMATS: [(&str, u8); 7] = [
 /// start 1 (the 개요 one has 0), so numbered paragraphs count on their own. An existing
 /// such shape is reused; otherwise one is added the same way.
 fn ensure_numbering(core: &mut DocumentCore, section: usize) -> u16 {
+    ensure_numbering_shape(core, section, &HWP_NUMBER_FORMATS, false)
+}
+
+/// The numbering shape with the level formats of `shape` (1-based id), added the way
+/// [`ensure_numbering`] adds one; `exact` also requires the number kinds to match.
+fn ensure_numbering_shape(
+    core: &mut DocumentCore,
+    section: usize,
+    shape: &NumberShape,
+    exact: bool,
+) -> u16 {
     use rhwp::model::style::{Numbering, NumberingHead};
     let doc = core.document_mut();
     let outline = doc
         .sections
         .get(section)
         .map_or(0, |s| s.section_def.outline_numbering_id as usize);
-    let hwp_formats = |n: &Numbering| {
+    let same = |n: &Numbering, exact: bool| {
         n.level_formats
             .iter()
-            .zip(HWP_NUMBER_FORMATS)
-            .all(|(f, (h, _))| f == h)
+            .zip(n.heads.iter())
+            .zip(shape)
+            .all(|((f, h), (want, code))| f == want && (!exact || h.number_format == *code))
     };
     let numberings = &doc.doc_info.numberings;
     if let Some(i) =
-        (0..numberings.len()).find(|&i| i + 1 != outline && hwp_formats(&numberings[i]))
+        (0..numberings.len()).find(|&i| i + 1 != outline && same(&numberings[i], exact))
     {
         return (i + 1) as u16;
     }
@@ -4710,19 +6787,22 @@ fn ensure_numbering(core: &mut DocumentCore, section: usize) -> u16 {
         .checked_sub(1)
         .and_then(|i| numberings.get(i))
         .cloned()
-        .unwrap_or_else(|| {
-            let mut n = Numbering::default();
-            for (i, (format, code)) in HWP_NUMBER_FORMATS.into_iter().enumerate() {
-                n.level_formats[i] = format.to_owned();
-                n.heads[i] = NumberingHead {
-                    number_format: code,
-                    attr: 1 << 3,
-                    ..Default::default()
-                };
-            }
-            n.level_start_numbers = [1; 7];
-            n
+        .unwrap_or_else(|| Numbering {
+            heads: [NumberingHead {
+                attr: 1 << 3,
+                ..Default::default()
+            }; 7],
+            level_start_numbers: [1; 7],
+            ..Default::default()
         });
+    if !same(&n, true) {
+        // the saved HWPX levels (incl. 8–10) describe the old formats
+        n.raw_para_heads = None;
+        for (i, (format, code)) in shape.iter().enumerate() {
+            n.level_formats[i] = (*format).to_owned();
+            n.heads[i].number_format = *code;
+        }
+    }
     n.raw_data = None;
     n.start_number = 1;
     doc.doc_info.numberings.push(n);
@@ -4763,6 +6843,69 @@ fn f(v: &Value, k: &str) -> Result<f64, EngineError> {
     v.get(k)
         .and_then(Value::as_f64)
         .ok_or_else(|| EngineError(format!("응답에 {k} 없음")))
+}
+
+/// Every match of `query` in body text and first-level cells (not inside 수식 or
+/// nested tables).
+fn find_in(core: &DocumentCore, query: &str, case_sensitive: bool) -> Vec<Range> {
+    if query.is_empty() {
+        return Vec::new();
+    }
+    let Ok(s) = core.search_all_text_native(query, case_sensitive, true) else {
+        return Vec::new();
+    };
+    let Ok(Value::Array(hits)) = serde_json::from_str::<Value>(&s) else {
+        return Vec::new();
+    };
+    let n = |v: &Value, k: &str| v.get(k).and_then(Value::as_u64).map(|x| x as usize);
+    hits.iter()
+        .filter(|h| h.get("equationControl").is_none())
+        .filter_map(|h| {
+            let (section, offset, len) = (n(h, "sec")?, n(h, "charOffset")?, n(h, "length")?);
+            if let Some(Value::Array(steps)) = h.get("cellPath") {
+                // 표 안의 표, 글상자 안의 표 …: `para` is the body paragraph holding it
+                let steps: Vec<(usize, usize, usize)> = steps
+                    .iter()
+                    .map(|e| {
+                        Some((
+                            n(e, "controlIndex")?,
+                            n(e, "cellIndex")?,
+                            n(e, "cellParaIndex")?,
+                        ))
+                    })
+                    .collect::<Option<_>>()?;
+                let start = Pos::Nested {
+                    section,
+                    parent_para: n(h, "para")?,
+                    path: CellPath::new(&steps)?,
+                    offset,
+                };
+                return Some(Range {
+                    start,
+                    end: start.with_offset(offset + len),
+                });
+            }
+            let start = match h.get("cellContext") {
+                Some(c) => Pos::Cell {
+                    section,
+                    parent_para: n(c, "parentPara")?,
+                    control: n(c, "ctrlIdx")?,
+                    cell: n(c, "cellIdx")?,
+                    cell_para: n(c, "cellPara")?,
+                    offset,
+                },
+                None => Pos::Body {
+                    section,
+                    para: n(h, "para")?,
+                    offset,
+                },
+            };
+            Some(Range {
+                start,
+                end: start.with_offset(offset + len),
+            })
+        })
+        .collect()
 }
 
 #[cfg(test)]

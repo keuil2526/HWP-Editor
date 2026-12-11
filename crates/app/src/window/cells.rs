@@ -231,6 +231,9 @@ impl Editor {
         table.attach(&repeat, 0, 1, 6, 1);
         table.attach(&caption("모든 셀의 안 여백"), 0, 2, 6, 1);
         let table_margins = margins(&table, 3, tp.margins_mm);
+        let tac = gtk::CheckButton::with_label("글자처럼 취급 (켜면 쪽을 넘어가도 나뉘지 않음)");
+        tac.set_active(tp.treat_as_char);
+        table.attach(&tac, 0, 9, 6, 1);
 
         // 셀 tab
         let cell = form();
@@ -282,9 +285,11 @@ impl Editor {
                 page_break: split.selected() as u8,
                 repeat_header: repeat.is_active(),
                 margins_mm: [0, 1, 2, 3].map(|i| table_margins[i].value()),
+                treat_as_char: tac.is_active(),
             };
             let table_changed = new_table.page_break != tp.page_break
                 || new_table.repeat_header != tp.repeat_header
+                || new_table.treat_as_char != tp.treat_as_char
                 || (0..4).any(|i| !near(new_table.margins_mm[i], tp.margins_mm[i]));
             let va = valign.selected() as u8;
             let m = [0, 1, 2, 3].map(|i| cell_margins[i].value());

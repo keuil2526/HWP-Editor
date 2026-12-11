@@ -67,11 +67,12 @@ mod imp {
                     snapshot.pop();
                 }
             }
-            // 2. tint: light frosted glass, darker smoked glass in dark mode
+            // 2. tint: light frosted glass, darker smoked glass in dark mode; opaque enough
+            //    that page text scrolled underneath does not read through the labels
             let tint = if dark {
-                gtk::gdk::RGBA::new(0.13, 0.14, 0.17, 0.58)
+                gtk::gdk::RGBA::new(0.13, 0.14, 0.17, 0.86)
             } else {
-                gtk::gdk::RGBA::new(1.0, 1.0, 1.0, 0.56)
+                gtk::gdk::RGBA::new(1.0, 1.0, 1.0, 0.86)
             };
             snapshot.append_color(&tint, &bounds);
             // 3. a soft sheen from the top edge

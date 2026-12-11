@@ -1,10 +1,68 @@
 //! Hwp 2022's 서식 › 스타일, 개요, 글머리표, 문단 번호 and 한 수준 증가/감소.
 
 use super::*;
-use hwpedit_engine::{EngineError, ListKind};
+use hwpedit_engine::{EngineError, ListKind, NumberShape, HWP_NUMBER_FORMATS};
 
 /// 글머리표˅: the bullets offered, as in Hwp's 글머리표 gallery.
 pub(crate) const BULLETS: [char; 10] = ['●', '■', '◆', '▶', '○', '□', '◇', '▷', '★', '✓'];
+
+/// 문단 번호 모양 gallery: Hwp's own shape first.
+const NUMBER_SHAPES: [NumberShape; 4] = [
+    HWP_NUMBER_FORMATS,
+    [
+        ("^1.", 2),
+        ("^2.", 4),
+        ("^3.", 0),
+        ("^4)", 5),
+        ("(^5)", 0),
+        ("(^6)", 5),
+        ("^7", 1),
+    ],
+    [
+        ("^1.", 4),
+        ("^2.", 0),
+        ("^3.", 5),
+        ("^4)", 0),
+        ("^5)", 5),
+        ("(^6)", 0),
+        ("(^7)", 5),
+    ],
+    [
+        ("^1.", 0),
+        ("^1.^2.", 0),
+        ("^1.^2.^3.", 0),
+        ("^1.^2.^3.^4.", 0),
+        ("^5)", 0),
+        ("(^6)", 0),
+        ("^7", 1),
+    ],
+];
+
+/// How the first number of each level of `shape` looks: "1. 가. 1) …".
+fn shape_preview(shape: &NumberShape) -> String {
+    let first = |code: u8| match code {
+        1 => "①",
+        2 => "Ⅰ",
+        3 => "ⅰ",
+        4 => "A",
+        5 => "a",
+        8 => "가",
+        12 => "일",
+        13 => "一",
+        _ => "1",
+    };
+    shape
+        .iter()
+        .map(|(format, _)| {
+            let mut s = (*format).to_owned();
+            for (n, (_, code)) in shape.iter().enumerate() {
+                s = s.replace(&format!("^{}", n + 1), first(*code));
+            }
+            s
+        })
+        .collect::<Vec<_>>()
+        .join("  ")
+}
 
 impl Editor {
     pub(super) fn install_list_actions(self: &Rc<Self>) {
@@ -26,6 +84,8 @@ impl Editor {
         add("level-up", |ed| ed.change_level(-1));
         add("level-down", |ed| ed.change_level(1));
         add("style-dialog", |ed| ed.style_dialog());
+        add("number-shape", |ed| ed.number_shape_dialog(false));
+        add("outline-shape", |ed| ed.number_shape_dialog(true));
 
         let typed = |name: &str, ty: &glib::VariantTy, f: fn(&Rc<Editor>, &glib::Variant)| {
             let a = gio::SimpleAction::new(name, Some(ty));
@@ -68,6 +128,8 @@ impl Editor {
             "level-up",
             "level-down",
             "style-dialog",
+            "number-shape",
+            "outline-shape",
             "style-name",
             "style",
             "bullet",
@@ -110,6 +172,56 @@ impl Editor {
         } else {
             self.apply_paras(|d, r| d.set_list(r, ListKind::None, bullet));
         }
+    }
+
+    /// 서식 › 문단 번호 모양 (number the caret's paragraphs with a shape from the gallery)
+    /// or, with `outline`, 개요 번호 모양 (the shape of every 개요 in the caret's 구역).
+    fn number_shape_dialog(self: &Rc<Self>, outline: bool) {
+        let list = gtk::ListBox::builder()
+            .selection_mode(gtk::SelectionMode::Single)
+            .css_classes(["boxed-list"])
+            .build();
+        for shape in &NUMBER_SHAPES {
+            list.append(
+                &gtk::Label::builder()
+                    .label(shape_preview(shape))
+                    .xalign(0.0)
+                    .margin_start(10)
+                    .margin_end(10)
+                    .margin_top(8)
+                    .margin_bottom(8)
+                    .build(),
+            );
+        }
+        list.select_row(list.row_at_index(0).as_ref());
+        let (title, body) = if outline {
+            ("개요 번호 모양", "이 구역의 모든 개요, 수준 1부터 7까지")
+        } else {
+            ("문단 번호 모양", "수준 1부터 7까지의 번호")
+        };
+        let d = adw::AlertDialog::new(Some(title), Some(body));
+        d.set_extra_child(Some(&list));
+        d.add_responses(&[("cancel", "취소"), ("apply", "설정")]);
+        d.set_response_appearance("apply", adw::ResponseAppearance::Suggested);
+        d.set_default_response(Some("apply"));
+        d.set_close_response("cancel");
+        let weak = Rc::downgrade(self);
+        d.connect_response(None, move |_, r| {
+            let Some(ed) = weak.upgrade() else { return };
+            let Some(i) = list.selected_row().map(|row| row.index() as usize) else {
+                return;
+            };
+            if r != "apply" {
+                return;
+            }
+            let shape = NUMBER_SHAPES[i];
+            if outline {
+                ed.apply_paras(move |d, r| d.set_outline_shape(r.start, &shape));
+            } else {
+                ed.apply_paras(move |d, r| d.set_number_shape(r, &shape));
+            }
+        });
+        d.present(Some(&self.win));
     }
 
     fn change_level(self: &Rc<Self>, delta: i8) {
@@ -186,5 +298,19 @@ impl Editor {
             dlg.close();
         });
         d.present(Some(&self.win));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn number_shape_previews() {
+        assert_eq!(
+            shape_preview(&NUMBER_SHAPES[0]),
+            "1.  가.  1)  가)  (1)  (가)  ①"
+        );
+        assert!(shape_preview(&NUMBER_SHAPES[3]).starts_with("1.  1.1.  1.1.1."));
     }
 }

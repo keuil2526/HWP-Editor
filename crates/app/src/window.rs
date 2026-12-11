@@ -20,11 +20,17 @@ mod cells;
 mod equation;
 mod features;
 mod lists;
+mod object_props;
+mod objects;
 mod page;
 mod shapes;
+mod tab_stops;
+mod table_tools;
+mod tools;
 mod view;
 pub(crate) use cells::{BORDER_KINDS, BORDER_SIDES, BORDER_WIDTHS};
 pub(crate) use lists::BULLETS;
+pub(crate) use shapes::shape_path;
 
 const PAGE_GAP: i32 = 24;
 
@@ -38,7 +44,7 @@ const ALIGNS: [Align; 6] = [
     Align::Distribute,
     Align::Split,
 ];
-const TABLE_ACTIONS: [&str; 19] = [
+const TABLE_ACTIONS: [&str; 26] = [
     "table-row-equal",
     "table-copy",
     "table-select",
@@ -57,6 +63,13 @@ const TABLE_ACTIONS: [&str; 19] = [
     "table-col-delete",
     "cell-merge",
     "cell-split",
+    "table-split",
+    "table-join",
+    "table-caption",
+    "table-caption-remove",
+    "table-fill",
+    "table-comma-add",
+    "table-comma-remove",
     "table-delete",
 ];
 const ZOOM_STEPS: [f64; 9] = [0.5, 0.67, 0.75, 0.9, 1.0, 1.25, 1.5, 2.0, 3.0];
@@ -239,6 +252,12 @@ struct State {
     corner_drag: Option<(Corner, f64, f64)>,
     /// A table selected as an object (Esc in a cell, as in Hwp): any cell of it.
     table_selected: Option<Pos>,
+    /// A 그림/도형 selected as an object: (page, paragraph, control).
+    object_selected: Option<(u32, Pos, usize)>,
+    object_drag: Option<objects::ObjectDrag>,
+    /// 도형 picked for drawing, and the drag drawing it.
+    draw_tool: Option<hwpedit_engine::ShapeKind>,
+    draw_drag: Option<shapes::DrawDrag>,
     /// Text we put on the system clipboard when copying a table object.
     object_clip_text: Option<String>,
     preedit: String,
@@ -506,7 +525,10 @@ impl Editor {
         ed.install_page_actions();
         ed.install_equation_actions();
         ed.install_shape_actions();
+        ed.install_object_props_action();
         ed.install_view_actions();
+        ed.install_tool_actions();
+        ed.install_table_tool_actions();
         ed.install_ribbon();
         ed.install_find();
         ed.install_input();
@@ -592,8 +614,17 @@ impl Editor {
                 } else {
                     self.banner.set_revealed(false);
                 }
+                let unpinned = self
+                    .state
+                    .borrow_mut()
+                    .loaded
+                    .as_mut()
+                    .map_or(0, |l| l.doc.unpin_tables_taller_than_page());
                 self.rebuild_pages();
                 self.stack.set_visible_child_name("doc");
+                if unpinned > 0 {
+                    self.toast("쪽보다 긴 표의 ‘글자처럼 취급’을 꺼서 다음 쪽으로 이어지게 했습니다 (되돌리기: Ctrl+Z)");
+                }
                 // like Hwp: an opened document has the caret at its start, so typing and
                 // the formatting tools work right away
                 self.set_caret(Some(Pos::Body {
@@ -757,6 +788,7 @@ impl Editor {
             self.set_enabled("page-break", in_body);
             self.set_enabled("char-shape", st.caret.is_some());
             self.set_enabled("para-shape", st.caret.is_some());
+            self.set_enabled("para-tabs", st.caret.is_some());
             self.set_enabled("insert-table", in_body);
             self.refresh_feature_actions(
                 st.caret.is_some(),
@@ -766,7 +798,10 @@ impl Editor {
             self.refresh_list_actions(st.caret.is_some());
             self.refresh_page_actions(st.caret.is_some());
             self.set_enabled("equation", st.caret.is_some());
-            self.refresh_shape_actions(in_body);
+            self.refresh_shape_actions(st.loaded.is_some());
+            for a in ["object-props", "object-z", "shape-text", "picture-replace"] {
+                self.set_enabled(a, st.loaded.is_some());
+            }
             self.refresh_cell_actions(matches!(st.caret, Some(Pos::Cell { .. })));
             for a in TABLE_ACTIONS {
                 self.set_enabled(a, in_cell);
@@ -823,12 +858,7 @@ impl Editor {
             None => format!("{}쪽", l.doc.page_count()),
         }];
         if let Some(p) = st.caret {
-            let (sec, para) = match p {
-                Pos::Body { section, para, .. } => (section, para),
-                Pos::Cell {
-                    section, cell_para, ..
-                } => (section, cell_para),
-            };
+            let (sec, para) = (p.section(), p.para());
             parts.push(format!("{}문단", para + 1));
             parts.push(format!("{}칸", p.offset() + 1));
             parts.push(format!("{chars}글자"));
@@ -876,6 +906,8 @@ impl Editor {
             area.set_draw_func(move |a, cr, _, _| {
                 if let Some(ed) = weak.upgrade() {
                     ed.draw_page(a, cr, page);
+                    ed.draw_object_selection(cr, page);
+                    ed.draw_drawing(cr, page);
                 }
             });
             let drag = gtk::GestureDrag::new();
@@ -885,10 +917,14 @@ impl Editor {
                     // grabbing a table border starts a resize instead of placing the caret
                     let hover = ed.state.borrow().border_hover.filter(|b| b.page == page);
                     let corner = ed.state.borrow().corner_hover.filter(|c| c.page == page);
-                    if let Some(c) = corner {
+                    if ed.draw_press(page, x, y) {
+                        // drawing a 도형
+                    } else if let Some(c) = corner {
                         ed.state.borrow_mut().corner_drag = Some((c, 0.0, 0.0));
                     } else if let Some(b) = hover {
                         ed.state.borrow_mut().border_drag = Some((b, b.at));
+                    } else if ed.object_press(page, x, y) {
+                        // a 그림/도형 was grabbed
                     } else {
                         let shift = g
                             .current_event_state()
@@ -905,7 +941,11 @@ impl Editor {
                 let (Some(ed), Some((x, y))) = (weak.upgrade(), g.start_point()) else {
                     return;
                 };
-                if ed.state.borrow().corner_drag.is_some() {
+                if ed.state.borrow().draw_drag.is_some() {
+                    ed.draw_drag(dx, dy, false);
+                } else if ed.state.borrow().object_drag.is_some() {
+                    ed.object_drag(dx, dy, false);
+                } else if ed.state.borrow().corner_drag.is_some() {
                     ed.drag_corner(page, dx, dy, false);
                 } else if ed.state.borrow().border_drag.is_some() {
                     ed.drag_border(page, dx, dy, false);
@@ -918,7 +958,11 @@ impl Editor {
             drag.connect_drag_end(move |_, dx, dy| {
                 if let Some(ed) = weak.upgrade() {
                     ed.stop_autoscroll();
-                    if ed.state.borrow().corner_drag.is_some() {
+                    if ed.state.borrow().draw_drag.is_some() {
+                        ed.draw_drag(dx, dy, true);
+                    } else if ed.state.borrow().object_drag.is_some() {
+                        ed.object_drag(dx, dy, true);
+                    } else if ed.state.borrow().corner_drag.is_some() {
                         ed.drag_corner(page, dx, dy, true);
                     } else if ed.state.borrow().border_drag.is_some() {
                         ed.drag_border(page, dx, dy, true);
@@ -944,7 +988,7 @@ impl Editor {
             double.connect_pressed(move |g, n, x, y| {
                 if n == 2 {
                     if let Some(ed) = weak.upgrade() {
-                        if ed.edit_equation_at(page, x, y) {
+                        if ed.edit_equation_at(page, x, y) || ed.object_double_click(page, x, y) {
                             g.set_state(gtk::EventSequenceState::Claimed);
                         }
                     }
@@ -955,7 +999,11 @@ impl Editor {
             let weak = Rc::downgrade(self);
             motion.connect_motion(move |c, x, y| {
                 if let (Some(ed), Some(w)) = (weak.upgrade(), c.widget()) {
-                    ed.hover_border(&w, page, x, y);
+                    if ed.state.borrow().draw_tool.is_some() {
+                        // the crosshair stays while drawing
+                    } else if !ed.object_hover(&w, page, x, y) {
+                        ed.hover_border(&w, page, x, y);
+                    }
                 }
             });
             area.add_controller(motion);
@@ -1073,6 +1121,25 @@ impl Editor {
         // Hwp-style corner marks around the text area
         if let Some(sz) = st.loaded.as_ref().and_then(|l| l.doc.page_size(page).ok()) {
             let (ml, mt, mr, mb) = sz.margins;
+            if self.view.get().grid {
+                // 격자: every 5mm over the text area, screen only (page pixels are 96 dpi)
+                let step = 5.0 / 25.4 * 96.0;
+                cr.set_source_rgba(0.45, 0.6, 0.85, 0.35);
+                cr.set_line_width(1.0);
+                let mut x = ml;
+                while x <= sz.width - mr + 0.01 {
+                    cr.move_to((x * zoom).round() + 0.5, mt * zoom);
+                    cr.line_to((x * zoom).round() + 0.5, (sz.height - mb) * zoom);
+                    x += step;
+                }
+                let mut y = mt;
+                while y <= sz.height - mb + 0.01 {
+                    cr.move_to(ml * zoom, (y * zoom).round() + 0.5);
+                    cr.line_to((sz.width - mr) * zoom, (y * zoom).round() + 0.5);
+                    y += step;
+                }
+                let _ = cr.stroke();
+            }
             let (x0, y0, x1, y1) = (
                 ml * zoom,
                 mt * zoom,
@@ -1529,6 +1596,7 @@ impl Editor {
             st.pending = None;
             st.after_object = None;
             st.table_selected = None;
+            st.object_selected = None;
             if let Some(l) = st.loaded.as_mut() {
                 l.doc.break_coalescing();
             }
@@ -1666,7 +1734,10 @@ impl Editor {
                 Some(_) => None,
                 None => Some(format!("{}pt", ps.line_spacing.1.round())),
             };
-            match (ps.line_spacing_pct, rb.line_spacing_label.borrow().as_deref()) {
+            match (
+                ps.line_spacing_pct,
+                rb.line_spacing_label.borrow().as_deref(),
+            ) {
                 // through the text: set_value alone keeps a "15pt" label when the
                 // value itself did not change
                 (Some(ls), _) => rb.line_spacing.set_text(&format!("{}", ls.round())),
@@ -1821,6 +1892,10 @@ impl Editor {
     fn after_model_change(self: &Rc<Self>, pages_changed: bool) {
         self.refresh_counts();
         let mut st = self.state.borrow_mut();
+        let unpinned = st
+            .loaded
+            .as_mut()
+            .is_some_and(|l| l.doc.take_unpinned_table());
         st.model_gen += 1;
         for c in st.cache.values_mut() {
             c.stale = true;
@@ -1830,6 +1905,11 @@ impl Editor {
             self.rebuild_pages();
         } else {
             self.resize_pages();
+        }
+        if unpinned {
+            self.toast(
+                "표가 한 쪽보다 길어져 「글자처럼 취급」을 끄고 다음 쪽으로 이어지게 했습니다 (실행 취소로 되돌림)",
+            );
         }
     }
 
@@ -2611,6 +2691,21 @@ impl Editor {
             WidgetExt::activate_action(&self.win, "win.style-dialog", None).ok();
             return glib::Propagation::Stop;
         }
+        // 한자 입력: F9 or the keyboard's 한자 key, before the page's own key handling
+        if (key == gdk::Key::F9 || key == gdk::Key::Hangul_Hanja)
+            && !mods.intersects(gdk::ModifierType::CONTROL_MASK | gdk::ModifierType::SHIFT_MASK)
+        {
+            WidgetExt::activate_action(&self.win, "win.hanja", None).ok();
+            return glib::Propagation::Stop;
+        }
+        if key == gdk::Key::Escape && self.state.borrow().draw_tool.is_some() {
+            self.stop_drawing();
+            return glib::Propagation::Stop;
+        }
+        // a 그림/도형 selected as an object takes Delete, Esc and the arrow keys
+        if self.object_key(key, mods) {
+            return glib::Propagation::Stop;
+        }
         // a table selected as an object takes Delete/Backspace/Esc/Ctrl+C/Ctrl+X
         // copy out first: an `if let` on the borrow would hold it through the edits below
         let selected = self.state.borrow().table_selected;
@@ -2817,6 +2912,27 @@ impl Editor {
         // on the page view, not the window: typing in ribbon entries must not reach the document
         self.scroller.add_controller(keys);
 
+        // touchpad pinch: scale from the zoom at gesture start, in 5% steps so each
+        // tiny finger move does not re-render every visible page
+        let pinch = gtk::GestureZoom::new();
+        let start = Rc::new(Cell::new(1.0));
+        let weak = Rc::downgrade(self);
+        let s = start.clone();
+        pinch.connect_begin(move |_, _| {
+            if let Some(ed) = weak.upgrade() {
+                s.set(ed.state.borrow().zoom);
+            }
+        });
+        let weak = Rc::downgrade(self);
+        pinch.connect_scale_changed(move |_, scale| {
+            let Some(ed) = weak.upgrade() else { return };
+            let z = ((start.get() * scale * 20.0).round() / 20.0).clamp(0.1, 4.0);
+            if (z - ed.state.borrow().zoom).abs() > 1e-6 {
+                ed.set_zoom(z);
+            }
+        });
+        self.scroller.add_controller(pinch);
+
         let weak = Rc::downgrade(self);
         self.im.connect_commit(move |_, text| {
             ime_log(format_args!("commit {text:?}"));
@@ -2908,6 +3024,7 @@ impl Editor {
         add("export-pdf", Box::new(|ed| ed.export_pdf()));
         add("char-shape", Box::new(|ed| ed.char_shape_dialog()));
         add("para-shape", Box::new(|ed| ed.para_shape_dialog()));
+        add("para-tabs", Box::new(|ed| ed.tab_dialog()));
         add("print", Box::new(|ed| ed.print()));
         add("zoom-fit-page", Box::new(|ed| ed.zoom_fit(true)));
         add("zoom-fit-width", Box::new(|ed| ed.zoom_fit(false)));
@@ -2950,6 +3067,10 @@ impl Editor {
         add(
             "cell-split",
             Box::new(|ed| ed.edit(|d, p, _| d.split_cell(p).map(Some))),
+        );
+        add(
+            "table-split",
+            Box::new(|ed| ed.edit(|d, p, _| d.split_table(p).map(Some))),
         );
         add(
             "table-delete",
@@ -3638,6 +3759,26 @@ impl Editor {
 
     /// Right-click: a menu for what is under the pointer (text, a cell, a selected table).
     fn context_menu(self: &Rc<Self>, w: &gtk::Widget, page: u32, x: f64, y: f64) {
+        // on a 그림/도형: select it and offer its 개체 속성
+        if self.state.borrow().draw_tool.is_none() && self.object_press(page, x, y) {
+            self.state.borrow_mut().object_drag = None;
+            // shortcut: 오려 두기·복사하기 of objects are not there yet, so only 개체 속성
+            let menu = gio::Menu::new();
+            let (picture, in_body) = self.selected_object().map_or((false, true), |(_, o)| {
+                (o.picture, matches!(o.pos, Pos::Body { .. }))
+            });
+            menu.append_section(None, &object_menu(picture, in_body));
+            let pop = gtk::PopoverMenu::from_model(Some(&menu));
+            pop.set_parent(w);
+            pop.set_has_arrow(false);
+            pop.set_pointing_to(Some(&gdk::Rectangle::new(x as i32, y as i32, 1, 1)));
+            pop.connect_closed(|p| {
+                let p = p.clone();
+                glib::idle_add_local_once(move || p.unparent());
+            });
+            pop.popup();
+            return;
+        }
         // move the caret to the click unless it lands inside the selection or selected table
         let zoom = self.state.borrow().zoom;
         let inside_sel = self.state.borrow().sel_rects.iter().any(|r| {
@@ -3701,6 +3842,10 @@ impl Editor {
                 let t = gio::Menu::new();
                 t.append(Some("표 선택 (Esc)"), Some("win.table-select"));
                 t.append(Some("표 복사하기"), Some("win.table-copy"));
+                t.append(Some("표 나누기"), Some("win.table-split"));
+                t.append(Some("표 붙이기"), Some("win.table-join"));
+                t.append(Some("캡션 넣기"), Some("win.table-caption"));
+                t.append(Some("캡션 지우기"), Some("win.table-caption-remove"));
                 t.append(Some("표 지우기"), Some("win.table-delete"));
                 menu.append_section(None, &t);
             } else {
@@ -3975,6 +4120,36 @@ impl Editor {
 
     /// Ask once per document before letting rhwp rewrite an edited HWPX.
     fn confirm_hwpx_rewrite(self: &Rc<Self>, then: impl FnOnce(&Rc<Editor>) + 'static) {
+        let text_box_hwp = matches!(
+            &self.state.borrow().loaded,
+            Some(l) if l.doc.format() == Format::Hwp && l.doc.has_new_text_box()
+        );
+        if text_box_hwp {
+            let d = adw::AlertDialog::new(
+                Some("글상자가 있는 HWP 저장"),
+                Some(
+                    "이 문서에 새로 그린 글상자가 있습니다. 이 편집기가 만든 글상자를 \
+                     HWP로 저장한 파일은 한글에서 열리는지 확인하지 못했습니다(예전 판에서는 \
+                     한글 2022가 열지 못했습니다). 새 문서라면 .hwpx로 저장하는 편이 안전합니다.\n\n\
+                     저장 전에 원본은 백업 폴더에 복사됩니다.",
+                ),
+            );
+            d.add_responses(&[("cancel", "취소"), ("save", "그래도 HWP로 저장")]);
+            d.set_response_appearance("save", adw::ResponseAppearance::Destructive);
+            d.set_default_response(Some("cancel"));
+            d.set_close_response("cancel");
+            let weak = Rc::downgrade(self);
+            let then = RefCell::new(Some(then));
+            d.connect_response(None, move |_, r| {
+                if let (Some(ed), Some(then), "save") =
+                    (weak.upgrade(), then.borrow_mut().take(), r)
+                {
+                    then(&ed);
+                }
+            });
+            d.present(Some(&self.win));
+            return;
+        }
         let needs = {
             let st = self.state.borrow();
             matches!(&st.loaded, Some(l) if l.doc.format() == Format::Hwpx && l.doc.edited())
@@ -4382,9 +4557,7 @@ fn precedes(a: Pos, b: Pos) -> bool {
 }
 
 fn section_of(p: Pos) -> usize {
-    match p {
-        Pos::Body { section, .. } | Pos::Cell { section, .. } => section,
-    }
+    p.section()
 }
 
 fn saved_msg(what: &str, backup: Option<&Path>) -> String {
@@ -4408,59 +4581,44 @@ fn font_families(w: &impl IsA<gtk::Widget>) -> Vec<String> {
 }
 
 fn para_index(p: Pos) -> usize {
-    match p {
-        Pos::Body { para, .. } => para,
-        Pos::Cell { cell_para, .. } => cell_para,
-    }
+    p.para()
 }
 
 fn prev_para(p: Pos) -> Option<Pos> {
-    match p {
-        Pos::Body { section, para, .. } if para > 0 => Some(Pos::Body {
-            section,
-            para: para - 1,
-            offset: 0,
-        }),
-        Pos::Cell {
-            section,
-            parent_para,
-            control,
-            cell,
-            cell_para,
-            ..
-        } if cell_para > 0 => Some(Pos::Cell {
-            section,
-            parent_para,
-            control,
-            cell,
-            cell_para: cell_para - 1,
-            offset: 0,
-        }),
-        _ => None,
-    }
+    (p.para() > 0).then(|| p.with_para(p.para() - 1).with_offset(0))
 }
 
 fn next_para(p: Pos) -> Option<Pos> {
-    match p {
-        Pos::Body { section, para, .. } => Some(Pos::Body {
-            section,
-            para: para + 1,
-            offset: 0,
-        }),
-        Pos::Cell {
-            section,
-            parent_para,
-            control,
-            cell,
-            cell_para,
-            ..
-        } => Some(Pos::Cell {
-            section,
-            parent_para,
-            control,
-            cell,
-            cell_para: cell_para + 1,
-            offset: 0,
-        }),
+    Some(p.with_para(p.para() + 1).with_offset(0))
+}
+
+/// The 그림·도형 commands on right-click: 개체 속성, 그림 바꾸기 or 글자 넣기, 순서.
+/// `in_body`: 순서 is offered only for body objects (a 그림 in a cell has none of its own).
+pub(crate) fn object_menu(picture: bool, in_body: bool) -> gio::Menu {
+    let m = gio::Menu::new();
+    let props = gio::Menu::new();
+    props.append(Some("개체 속성…"), Some("win.object-props"));
+    if picture {
+        props.append(Some("그림 바꾸기…"), Some("win.picture-replace"));
+    } else {
+        props.append(Some("글자 넣기"), Some("win.shape-text"));
     }
+    m.append_section(None, &props);
+    let order = gio::Menu::new();
+    for (label, z, accel) in [
+        ("맨 앞으로", "front", "<Control><Shift>Home"),
+        ("맨 뒤로", "back", "<Control><Shift>End"),
+        ("앞으로", "forward", "<Control><Shift>Page_Up"),
+        ("뒤로", "backward", "<Control><Shift>Page_Down"),
+    ] {
+        let i = gio::MenuItem::new(Some(label), None);
+        i.set_action_and_target_value(Some("win.object-z"), Some(&z.to_variant()));
+        // shown only: the editor handles these keys itself while an object is selected
+        i.set_attribute_value("accel", Some(&accel.to_variant()));
+        order.append_item(&i);
+    }
+    if in_body {
+        m.append_section(None, &order);
+    }
+    m
 }
