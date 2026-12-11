@@ -3819,3 +3819,55 @@ fn a_cell_picture_can_be_treated_as_a_character() {
     d.set_object_props(&moved, &p).unwrap();
     assert!(!d.objects_on_page(0)[0].inline);
 }
+
+#[test]
+fn a_cell_picture_on_the_second_page_of_a_split_cell_hangs_from_its_paragraph() {
+    // A 1×1 table whose one cell runs onto page 2, with a 자리 차지 그림 anchored
+    // 15 lines into the page-2 part: it is drawn from its paragraph, and the text
+    // after it follows it on that page (no gap, nothing pushed down).
+    let mut d = open(&blank());
+    let mut p = d.create_table(START, 1, 1).unwrap();
+    let mut anchor = p;
+    for i in 0..80 {
+        p = d.insert_text(p, &format!("줄 {i}")).unwrap();
+        if i == 60 {
+            anchor = p;
+        }
+        p = d.split_paragraph(p).unwrap();
+    }
+    d.insert_picture(
+        anchor,
+        include_bytes!("../../app/examples/lab-picture.png"),
+        "png",
+        (120, 60),
+        30.0,
+    )
+    .unwrap();
+    let find = |d: &Document| {
+        (0..d.page_count())
+            .find_map(|pg| d.objects_on_page(pg).first().map(|o| (pg, *o)))
+            .unwrap()
+    };
+    let (_, o) = find(&d);
+    let mut q = d.object_props(&o).unwrap();
+    q.inline = false;
+    q.wrap = "TopAndBottom".into();
+    q.vert_rel = "Para".into();
+    q.vert_align = "Top".into();
+    q.vert_mm = 20.0;
+    d.set_object_props(&o, &q).unwrap();
+    let (pg, o) = find(&d);
+    let line = d.caret_rect(o.pos.with_offset(0)).unwrap();
+    assert!(pg > 0 && line.page == pg, "{pg} {line:?}");
+    let cell_top = line.cell.unwrap().1;
+    assert!(line.y > cell_top + 100.0, "anchor not at the part's top: {line:?}");
+    let want = line.y + 20.0 * 96.0 / 25.4;
+    assert!((o.rect.1 - want).abs() < 3.0, "{:?} want y {want}", o.rect);
+    let next = d.caret_rect(o.pos.with_para(o.pos.para() + 1)).unwrap();
+    assert_eq!(next.page, pg, "{next:?}");
+    let bottom = o.rect.1 + o.rect.3;
+    assert!(
+        next.y >= bottom - 1.0 && next.y < bottom + 40.0,
+        "{next:?} picture bottom {bottom}"
+    );
+}

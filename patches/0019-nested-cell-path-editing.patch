@@ -32,6 +32,10 @@ Nested editing by cellPath (hwpedit 표 안의 표 / 글상자 안의 표)
   to hold it (sync_direct_owner_cell_for_picture, now pub(crate)), instead of floating
   on the table's paragraph over the cell; it leaves the same 8-unit trace as a body
   picture, so text after it follows it once it is 글자처럼 취급
+- table_partial: in the part of a page-split cell, a 자리 차지 + 문단 기준 picture whose
+  anchor paragraph is not the part's top and has no stored vpos (an edited paragraph)
+  hangs from that paragraph (anchor y + offset) instead of the cell's valign/top (#2071),
+  matching the space the composer reserves after it
 diff --git a/src/document_core/commands/formatting.rs b/src/document_core/commands/formatting.rs
 index b06d343..974152d 100644
 --- a/src/document_core/commands/formatting.rs
@@ -789,3 +793,23 @@ index 72adaf6..29c3e26 100644
      assert!(
          cap_para.controls.iter().any(
              |c| matches!(c, Control::AutoNumber(an) if an.assigned_number == 1 && an.number == 1)
+diff --git a/src/renderer/layout/table_partial.rs b/src/renderer/layout/table_partial.rs
+index d7b7c9cba0..7d2b641d43 100644
+--- a/src/renderer/layout/table_partial.rs
++++ b/src/renderer/layout/table_partial.rs
+@@ -3095,6 +3095,15 @@ impl LayoutEngine {
+                                             .map(|seg| hwpunit_to_px(seg.vertical_pos, self.dpi));
+                                         if let Some(vpos_px) = stored_flow_vpos {
+                                             content_top + vpos_px + v_off
++                                        } else if cut_units.is_some()
++                                            && picture_anchor_y > content_top + 1.0
++                                        {
++                                            // [hwpedit] 쪽에 걸친 셀의 조각에서 앵커 문단이 조각
++                                            // 맨 위가 아니고 쓸 저장 vpos 도 없으면(편집한 문단)
++                                            // 셀 valign 강제(#2071)는 맞지 않는다 — 그림이 조각
++                                            // 맨 위에 그려지고 자리는 문단 뒤에 비었다. 앵커
++                                            // 문단 자리에서 오프셋만큼 내려 그린다.
++                                            picture_anchor_y + v_off
+                                         } else {
+                                             // [#6782] **음수** 세로 오프셋이 그림을 칸 내용
+                                             // 영역 **위로 통째로** 밀어내면 한/글은 그 오프셋을

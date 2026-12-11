@@ -944,7 +944,10 @@ impl Editor {
                 if ed.state.borrow().draw_drag.is_some() {
                     ed.draw_drag(dx, dy, false);
                 } else if ed.state.borrow().object_drag.is_some() {
-                    ed.object_drag(dx, dy, false);
+                    let free = g
+                        .current_event_state()
+                        .contains(gdk::ModifierType::SHIFT_MASK);
+                    ed.object_drag(dx, dy, free, false);
                 } else if ed.state.borrow().corner_drag.is_some() {
                     ed.drag_corner(page, dx, dy, false);
                 } else if ed.state.borrow().border_drag.is_some() {
@@ -955,13 +958,16 @@ impl Editor {
                 }
             });
             let weak = Rc::downgrade(self);
-            drag.connect_drag_end(move |_, dx, dy| {
+            drag.connect_drag_end(move |g, dx, dy| {
                 if let Some(ed) = weak.upgrade() {
                     ed.stop_autoscroll();
                     if ed.state.borrow().draw_drag.is_some() {
                         ed.draw_drag(dx, dy, true);
                     } else if ed.state.borrow().object_drag.is_some() {
-                        ed.object_drag(dx, dy, true);
+                        let free = g
+                            .current_event_state()
+                            .contains(gdk::ModifierType::SHIFT_MASK);
+                        ed.object_drag(dx, dy, free, true);
                     } else if ed.state.borrow().corner_drag.is_some() {
                         ed.drag_corner(page, dx, dy, true);
                     } else if ed.state.borrow().border_drag.is_some() {
