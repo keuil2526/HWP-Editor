@@ -1727,7 +1727,28 @@ impl Document {
 
     /// The caret right after the inline object at `pos` (see [`Self::hit_test_at_object`]).
     pub fn caret_rect_after_object(&self, pos: Pos) -> Result<CaretRect, EngineError> {
-        self.caret_rect_logical(pos.with_offset(self.logical_offset(pos, true)))
+        let r = self.caret_rect_logical(pos.with_offset(self.logical_offset(pos, true)))?;
+        // rhwp's cell caret falls back to the line start when a 글자처럼 취급 그림 ends the
+        // cell paragraph: put it after the picture, its foot on the picture's
+        if matches!(pos, Pos::Body { .. }) || pos.offset() < self.para_len(pos) {
+            return Ok(r);
+        }
+        let Some(control) = self.object_at(pos, true) else {
+            return Ok(r);
+        };
+        let at = pos.with_offset(0);
+        Ok(self
+            .objects_on_page(r.page)
+            .into_iter()
+            .find(|o| o.pos == at && o.control == control && o.inline)
+            .map_or(r, |o| {
+                let (x, y, w, h) = o.rect;
+                CaretRect {
+                    x: x + w,
+                    y: y + h - r.height,
+                    ..r
+                }
+            }))
     }
 
     /// Our offsets count text only; rhwp's caret, hit test and paragraph split count each

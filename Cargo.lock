@@ -954,7 +954,7 @@ dependencies = [
 
 [[package]]
 name = "hwpedit"
-version = "0.9.23"
+version = "0.9.24"
 dependencies = [
  "fontdb",
  "gtk4",
@@ -967,7 +967,7 @@ dependencies = [
 
 [[package]]
 name = "hwpedit-core"
-version = "0.9.23"
+version = "0.9.24"
 dependencies = [
  "flate2",
  "zip",
@@ -975,7 +975,7 @@ dependencies = [
 
 [[package]]
 name = "hwpedit-engine"
-version = "0.9.23"
+version = "0.9.24"
 dependencies = [
  "cfb",
  "flate2",
@@ -987,7 +987,7 @@ dependencies = [
 
 [[package]]
 name = "hwpedit-verify"
-version = "0.9.23"
+version = "0.9.24"
 dependencies = [
  "hwpedit-core",
  "hwpedit-engine",

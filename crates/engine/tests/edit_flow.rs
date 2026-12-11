@@ -3770,3 +3770,52 @@ fn pictures_go_in_table_cells_and_move_there() {
     }
     assert!(d.objects_on_page(0).is_empty());
 }
+
+#[test]
+fn a_cell_picture_can_be_treated_as_a_character() {
+    let mut d = open(&blank());
+    let c = d.create_table(START, 2, 2).unwrap();
+    d.insert_picture(
+        c,
+        include_bytes!("../../app/examples/lab-picture.png"),
+        "png",
+        (120, 60),
+        30.0,
+    )
+    .unwrap();
+    let o = d.objects_on_page(0)[0];
+    let mut p = d.object_props(&o).unwrap();
+    p.inline = true;
+    d.set_object_props(&o, &p).unwrap();
+    let o = d.objects_on_page(0)[0];
+    assert!(o.inline && o.pos == c, "{o:?}");
+    let (x, y, w, h) = o.rect;
+    // the caret after it stands at its right edge, on its foot
+    let r = d.caret_rect_after_object(c).unwrap();
+    assert!(
+        (r.x - (x + w)).abs() < 1.0 && r.y > y && r.y < y + h,
+        "{r:?} {:?}",
+        o.rect
+    );
+    // text typed after it follows it, text before it pushes it right
+    let e = d.insert_text_after_object(c, "AB").unwrap();
+    assert!(d.caret_rect(e).unwrap().x > x + w, "{:?}", d.caret_rect(e));
+    d.insert_text(c, "C").unwrap();
+    let moved = d.objects_on_page(0)[0];
+    assert!(moved.rect.0 > x, "{:?}", moved.rect);
+    for (f, back) in reopen_both(&d) {
+        let b = back.objects_on_page(0)[0];
+        assert!(b.inline, "{f:?}");
+        assert!(
+            (b.rect.0 - moved.rect.0).abs() < 1.0,
+            "{f:?} {:?} {:?}",
+            b.rect,
+            moved.rect
+        );
+    }
+    // and back to floating
+    let mut p = d.object_props(&moved).unwrap();
+    p.inline = false;
+    d.set_object_props(&moved, &p).unwrap();
+    assert!(!d.objects_on_page(0)[0].inline);
+}

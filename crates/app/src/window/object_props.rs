@@ -66,6 +66,132 @@ impl Choice {
     }
 }
 
+/// 본문과의 배치 as four picture buttons, as Hwp shows them. A stored value the four do
+/// not cover (Tight, Through) leaves none pressed and is kept unless one is pressed.
+struct WrapPicker {
+    row: gtk::Box,
+    value: Rc<RefCell<String>>,
+}
+
+impl WrapPicker {
+    fn new(current: &str) -> Self {
+        let value = Rc::new(RefCell::new(current.to_string()));
+        let row = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+        let mut first: Option<gtk::ToggleButton> = None;
+        for (label, v) in WRAPS {
+            let area = gtk::DrawingArea::builder()
+                .content_width(44)
+                .content_height(34)
+                .build();
+            area.set_draw_func(move |a, cr, w, h| draw_wrap(&a.color(), cr, w as f64, h as f64, v));
+            let b = gtk::Box::new(gtk::Orientation::Vertical, 2);
+            b.append(&area);
+            b.append(&gtk::Label::new(Some(label)));
+            let t = gtk::ToggleButton::builder()
+                .child(&b)
+                .tooltip_text(label)
+                .active(v == current)
+                .build();
+            match &first {
+                Some(f) => t.set_group(Some(f)),
+                None => first = Some(t.clone()),
+            }
+            let value = value.clone();
+            t.connect_toggled(move |t| {
+                if t.is_active() {
+                    *value.borrow_mut() = v.to_string();
+                }
+            });
+            row.append(&t);
+        }
+        WrapPicker { row, value }
+    }
+
+    fn value(&self) -> String {
+        self.value.borrow().clone()
+    }
+}
+
+/// A 배치 picture: lines of text and the object (blue box) placed as `wrap` places it.
+fn draw_wrap(fg: &gdk::RGBA, cr: &cairo::Context, w: f64, h: f64, wrap: &str) {
+    let (bx, by, bw, bh) = (
+        (w * 0.32).round(),
+        (h * 0.28).round(),
+        (w * 0.36).round(),
+        (h * 0.44).round(),
+    );
+    let blue = |cr: &cairo::Context, a: f64| cr.set_source_rgba(0.21, 0.52, 0.89, a);
+    let ink = |cr: &cairo::Context| {
+        cr.set_source_rgba(fg.red() as f64, fg.green() as f64, fg.blue() as f64, 0.75)
+    };
+    let boxed = |cr: &cairo::Context, fill: f64| {
+        cr.rectangle(bx + 0.5, by + 0.5, bw - 1.0, bh - 1.0);
+        blue(cr, fill);
+        let _ = cr.fill_preserve();
+        blue(cr, 1.0);
+        cr.set_line_width(1.0);
+        let _ = cr.stroke();
+    };
+    if wrap == "BehindText" {
+        boxed(cr, 0.35);
+    }
+    ink(cr);
+    cr.set_line_width(1.5);
+    let mut y = 3.5;
+    while y < h - 2.0 {
+        let beside = y > by - 1.0 && y < by + bh + 1.0;
+        match (wrap, beside) {
+            ("Square", true) => {
+                cr.move_to(3.0, y);
+                cr.line_to(bx - 3.0, y);
+                cr.move_to(bx + bw + 3.0, y);
+                cr.line_to(w - 3.0, y);
+            }
+            ("TopAndBottom", true) => {}
+            _ => {
+                cr.move_to(3.0, y);
+                cr.line_to(w - 3.0, y);
+            }
+        }
+        y += 4.0;
+    }
+    let _ = cr.stroke();
+    match wrap {
+        "BehindText" => {}
+        "InFrontOfText" => boxed(cr, 1.0),
+        _ => boxed(cr, 0.35),
+    }
+}
+
+/// 비율 유지: while `keep` is on, a new width sets the height (and the other way) at the
+/// ratio the two had when it was turned on.
+fn keep_ratio(keep: &gtk::CheckButton, width: &gtk::SpinButton, height: &gtk::SpinButton) {
+    let ratio = Rc::new(std::cell::Cell::new(
+        width.value() / height.value().max(0.01),
+    ));
+    let busy = Rc::new(std::cell::Cell::new(false));
+    {
+        let (ratio, width, height) = (ratio.clone(), width.clone(), height.clone());
+        keep.connect_toggled(move |k| {
+            if k.is_active() {
+                ratio.set(width.value() / height.value().max(0.01));
+            }
+        });
+    }
+    for (from, to, scale) in [(width, height, false), (height, width, true)] {
+        let (keep, to, ratio, busy) = (keep.clone(), to.clone(), ratio.clone(), busy.clone());
+        from.connect_value_changed(move |f| {
+            if !keep.is_active() || busy.get() {
+                return;
+            }
+            busy.set(true);
+            let r = ratio.get();
+            to.set_value(if scale { f.value() * r } else { f.value() / r });
+            busy.set(false);
+        });
+    }
+}
+
 fn spin(value: f64, min: f64, max: f64, step: f64, digits: u32) -> gtk::SpinButton {
     let s = gtk::SpinButton::with_range(min, max, step);
     s.set_digits(digits);
@@ -235,7 +361,15 @@ impl Editor {
         g.attach(&width, 1, 0, 1, 1);
         g.attach(&features::caption("높이 (mm)"), 2, 0, 1, 1);
         g.attach(&height, 3, 0, 1, 1);
-        g.attach(&protect, 1, 1, 3, 1);
+        // 비율 유지: not stored in the file, a dialog aid (on for 그림)
+        let keep = gtk::CheckButton::builder()
+            .label("비율 유지")
+            .active(o.picture)
+            .build();
+        let row = gtk::Box::new(gtk::Orientation::Horizontal, 12);
+        row.append(&protect);
+        row.append(&keep);
+        g.attach(&row, 1, 1, 3, 1);
         for s in [&width, &height] {
             s.set_sensitive(!cur.size_protect);
             protect
@@ -243,14 +377,13 @@ impl Editor {
                 .invert_boolean()
                 .build();
         }
+        keep_ratio(&keep, &width, &height);
         let inline = gtk::CheckButton::builder()
             .label("글자처럼 취급")
             .active(cur.inline)
-            // rhwp moves a 그림 between inline and floating only in body text
-            .sensitive(matches!(o.pos, Pos::Body { .. }))
             .build();
         g.attach(&inline, 0, 2, 4, 1);
-        let wrap = Choice::new(&WRAPS, &cur.wrap);
+        let wrap = WrapPicker::new(&cur.wrap);
         let horz_rel = Choice::new(&HORZ_RELS, &cur.horz_rel);
         let horz_align = Choice::new(&HORZ_ALIGNS, &cur.horz_align);
         let horz = spin(cur.horz_mm, -1000.0, 1000.0, 1.0, 2);
@@ -267,7 +400,7 @@ impl Editor {
             .build();
         let place = features::form();
         place.attach(&features::caption("본문과의 배치"), 0, 0, 1, 1);
-        place.attach(&wrap.drop, 1, 0, 3, 1);
+        place.attach(&wrap.row, 1, 0, 3, 1);
         for (r, (name, rel, align, off)) in [
             ("가로", &horz_rel, &horz_align, &horz),
             ("세로", &vert_rel, &vert_align, &vert),

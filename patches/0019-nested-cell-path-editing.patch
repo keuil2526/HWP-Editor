@@ -30,8 +30,8 @@ Nested editing by cellPath (hwpedit 표 안의 표 / 글상자 안의 표)
 - new insert_picture_in_cell_native: a picture put in a table cell goes in the cell
   paragraph (floating, 문단 기준, as in a 글상자) with flow_with_text, and the cell grows
   to hold it (sync_direct_owner_cell_for_picture, now pub(crate)), instead of floating
-  on the table's paragraph over the cell
-
+  on the table's paragraph over the cell; it leaves the same 8-unit trace as a body
+  picture, so text after it follows it once it is 글자처럼 취급
 diff --git a/src/document_core/commands/formatting.rs b/src/document_core/commands/formatting.rs
 index b06d343..974152d 100644
 --- a/src/document_core/commands/formatting.rs
@@ -174,7 +174,7 @@ index b06d343..974152d 100644
      /// mode: 0 = 앞 번호 목록에 이어 (기본), 1 = 이전 번호 목록에 이어, 2 = 새 번호 목록 시작
      /// start_num: mode=2일 때 시작 번호
 diff --git a/src/document_core/commands/object_ops/picture.rs b/src/document_core/commands/object_ops/picture.rs
-index 6f2cf59..b035665 100644
+index 6f2cf59..08a3561 100644
 --- a/src/document_core/commands/object_ops/picture.rs
 +++ b/src/document_core/commands/object_ops/picture.rs
 @@ -1522,6 +1522,9 @@ impl DocumentCore {
@@ -307,7 +307,23 @@ index 6f2cf59..b035665 100644
                      vert_rel_to: VertRelTo::Para,
                      horz_rel_to: HorzRelTo::Para,
                      text_wrap: crate::model::shape::TextWrap::Square,
-@@ -1751,6 +1838,16 @@ impl DocumentCore {
+@@ -1740,7 +1827,14 @@ impl DocumentCore {
+                         .controls
+                         .insert(new_ctrl_idx, Control::Picture(Box::new(pic)));
+                     target_para.ctrl_data_records.insert(new_ctrl_idx, None);
+-                    target_para.shift_for_inline_control_insert(new_ctrl_idx, char_offset);
++                    if in_table_cell {
++                        // [hwpedit] 본문 경로(leave_coordinate_trace)처럼 스트림 8칸도
++                        // 센다 — 셀 그림을 글자처럼 취급으로 바꿨을 때 뒤 글자가 그림
++                        // 뒤에 오게
++                        Self::leave_coordinate_trace(target_para, new_ctrl_idx, char_offset);
++                    } else {
++                        target_para.shift_for_inline_control_insert(new_ctrl_idx, char_offset);
++                    }
+                     target_para.control_mask |= 0x00000800;
+                     let logical_positions =
+                         crate::document_core::helpers::find_logical_control_positions(target_para);
+@@ -1751,6 +1845,16 @@ impl DocumentCore {
                          + 1;
                      (new_ctrl_idx, logical_after)
                  };
