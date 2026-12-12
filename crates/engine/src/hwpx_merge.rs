@@ -483,6 +483,119 @@ fn merge_regrouped(o: &[&Node], b: &[&Node], n: &[&Node], cx: &Ctx) -> Option<Ve
 
 /// Merge one XML part; `None` if any of the three does not parse or the roots differ.
 fn merge_part(orig: &[u8], base: &[u8], new: &[u8]) -> Option<Vec<u8>> {
+    merge_part_as_is(orig, base, new).or_else(|| {
+        // A package written with other prefixes for Hancom's namespaces (`ns0:` for `hh:`,
+        // as some tools write it) matches rhwp's element names once the prefixes are the
+        // same: the same XML, so the original's content can be kept.
+        merge_part_as_is(&with_prefixes_of(orig, base)?, base, new)
+    })
+}
+
+/// `xmlns:P="uri"` declarations on the root element of `xml`.
+fn root_prefixes(xml: &[u8]) -> Option<Vec<(Vec<u8>, Vec<u8>)>> {
+    let (_, root, _) = parse_doc(xml)?;
+    let mut out = Vec::new();
+    let mut i = 0;
+    let start = root.start;
+    while let Some(k) = find(start, i, b"xmlns:") {
+        let name_end = k + 6 + start[k + 6..].iter().position(|&c| c == b'=')?;
+        let q = *start.get(name_end + 1)?;
+        let val_end = name_end + 2 + start[name_end + 2..].iter().position(|&c| c == q)?;
+        out.push((
+            start[k + 6..name_end].to_vec(),
+            start[name_end + 2..val_end].to_vec(),
+        ));
+        i = val_end;
+    }
+    Some(out)
+}
+
+/// `orig` with each namespace prefix renamed to the one `base` declares for the same URI;
+/// `None` when nothing differs or the renaming could clash.
+fn with_prefixes_of(orig: &[u8], base: &[u8]) -> Option<Vec<u8>> {
+    let (op, bp) = (root_prefixes(orig)?, root_prefixes(base)?);
+    let mut map: HashMap<Vec<u8>, Vec<u8>> = HashMap::new();
+    for (p, uri) in &op {
+        if let Some((q, _)) = bp.iter().find(|(_, u)| u == uri) {
+            if q != p {
+                map.insert(p.clone(), q.clone());
+            }
+        }
+    }
+    if map.is_empty() {
+        return None;
+    }
+    // a target prefix the original already uses for something else would merge two namespaces
+    if map
+        .values()
+        .any(|q| op.iter().any(|(p, _)| p == q && !map.contains_key(p)))
+    {
+        return None;
+    }
+    let rename = |name: &[u8], out: &mut Vec<u8>| {
+        let (prefix, local, xmlns) = match name.strip_prefix(b"xmlns:") {
+            Some(p) => (p, &b""[..], true),
+            None => match name.iter().position(|&c| c == b':') {
+                Some(c) => (&name[..c], &name[c..], false),
+                None => (&b""[..], name, false),
+            },
+        };
+        match map.get(prefix) {
+            Some(q) if xmlns => {
+                out.extend_from_slice(b"xmlns:");
+                out.extend_from_slice(q);
+            }
+            Some(q) => {
+                out.extend_from_slice(q);
+                out.extend_from_slice(local);
+            }
+            None => out.extend_from_slice(name),
+        }
+    };
+    let mut out = Vec::with_capacity(orig.len());
+    let mut i = 0;
+    while i < orig.len() {
+        if orig[i] != b'<' {
+            out.push(orig[i]);
+            i += 1;
+            continue;
+        }
+        if let Some(k) = special_end(orig, i)? {
+            out.extend_from_slice(&orig[i..k]);
+            i = k;
+            continue;
+        }
+        let end = tag_end(orig, i)?;
+        let tag = &orig[i..=end];
+        // `<` or `</`, then the element name
+        let mut j = if tag.get(1) == Some(&b'/') { 2 } else { 1 };
+        out.extend_from_slice(&tag[..j]);
+        let name_len = tag[j..]
+            .iter()
+            .position(|c| c.is_ascii_whitespace() || *c == b'/' || *c == b'>')?;
+        rename(&tag[j..j + name_len], &mut out);
+        j += name_len;
+        // attributes: name="value", values copied as they are
+        while j < tag.len() {
+            let c = tag[j];
+            if c.is_ascii_whitespace() || c == b'/' || c == b'>' {
+                out.push(c);
+                j += 1;
+                continue;
+            }
+            let eq = j + tag[j..].iter().position(|&c| c == b'=')?;
+            rename(&tag[j..eq], &mut out);
+            let q = *tag.get(eq + 1)?;
+            let close = eq + 2 + tag[eq + 2..].iter().position(|&c| c == q)?;
+            out.extend_from_slice(&tag[eq..=close]);
+            j = close + 1;
+        }
+        i = end + 1;
+    }
+    Some(out)
+}
+
+fn merge_part_as_is(orig: &[u8], base: &[u8], new: &[u8]) -> Option<Vec<u8>> {
     let (op, o, oe) = parse_doc(orig)?;
     let (_, b, _) = parse_doc(base)?;
     let (_, n, _) = parse_doc(new)?;
@@ -700,6 +813,21 @@ mod tests {
             m(o, b, n),
             r#"<?xml version="1.0"?><r><p a="1"  b="2"><x:keep/><t>one</t></p><p><t>TWO</t></p></r>"#
         );
+    }
+
+    #[test]
+    fn other_prefixes_for_the_same_namespaces_still_merge() {
+        // `ns0:` where rhwp writes `hh:`; the original's extra element must survive
+        let o = r#"<?xml version="1.0"?><!-- <ns0:c> --><ns0:r xmlns:ns0="urn:h" xmlns:x="urn:x"><ns0:f/><x:keep v="ns0:z"/><ns0:c ns0:n="1"><ns0:t>a</ns0:t></ns0:c><ns0:s/></ns0:r>"#;
+        let b = r#"<hh:r xmlns:hh="urn:h" xmlns:x="urn:x"><hh:f/><hh:c hh:n="1"><hh:t>a</hh:t></hh:c><hh:s/></hh:r>"#;
+        let n = r#"<hh:r xmlns:hh="urn:h" xmlns:x="urn:x"><hh:f/><hh:c hh:n="2"><hh:t>a</hh:t></hh:c><hh:s/></hh:r>"#;
+        assert_eq!(
+            m(o, b, n),
+            r#"<?xml version="1.0"?><!-- <ns0:c> --><hh:r xmlns:hh="urn:h" xmlns:x="urn:x"><hh:f/><x:keep v="ns0:z"/><hh:c hh:n="2"><hh:t>a</hh:t></hh:c><hh:s/></hh:r>"#
+        );
+        // a prefix the original already uses for another namespace is not borrowed
+        let o = r#"<ns0:r xmlns:ns0="urn:h" xmlns:hh="urn:other"><ns0:t>one</ns0:t></ns0:r>"#;
+        assert!(with_prefixes_of(o.as_bytes(), b.as_bytes()).is_none());
     }
 
     #[test]

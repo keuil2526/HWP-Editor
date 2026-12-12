@@ -6291,9 +6291,19 @@ impl Document {
         let Ok(merged) = hwpx_merge::merge(src, base, &new) else {
             return new;
         };
-        match (again(&merged), again(&new)) {
-            (Some(a), Some(b)) if hwpx_merge::same_package(&a, &b) => merged,
-            _ => new,
+        let Some(a) = again(&merged) else {
+            return new;
+        };
+        // The merge is right when rhwp reads it back as the edited document: re-exported it
+        // is rhwp's own output for that document, or what rhwp's output re-exports to. The
+        // first also holds when rhwp misreads its *own* output (a field end moved on reread),
+        // where only the merge keeps the document — refusing it there saved the worse file.
+        if hwpx_merge::same_package(&a, &new)
+            || again(&new).is_some_and(|b| hwpx_merge::same_package(&a, &b))
+        {
+            merged
+        } else {
+            new
         }
     }
 

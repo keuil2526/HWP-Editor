@@ -51,6 +51,12 @@ Nested editing by cellPath (hwpedit 표 안의 표 / 글상자 안의 표)
   and an 어울림 picture's visual bottom in the cell's content height (valign) counts
   its caption band (자리 차지 already counts a bottom caption), so the caption is not
   clipped at the cell bottom
+- HWPX header with other namespace prefixes (ns0:/ns1: for hh:/hc:, as Python's
+  ElementTree writes them): the spliced numbering/bullet paraHead runs and the
+  settings tail (compatibleDocument/docOption, memoProperties) are kept with the
+  standard prefixes, so the re-exported header declares every prefix it uses and keeps
+  the original's layoutCompatibility children (before: undeclared ns0:paraHead, and
+  the tail fell back to the hard-coded empty layoutCompatibility)
 diff --git a/src/document_core/commands/formatting.rs b/src/document_core/commands/formatting.rs
 index b06d343..974152d 100644
 --- a/src/document_core/commands/formatting.rs
@@ -973,6 +979,114 @@ index 406dd1b..550179a 100644
          invalid
      }
      /// [#5910] 병합 셀 선언 높이가 걸친 행들의 단일행 선언 합보다 **작을** 때, 한글이
+diff --git a/src/parser/hwpx/header.rs b/src/parser/hwpx/header.rs
+index 3b82bee..e8d0b81 100644
+--- a/src/parser/hwpx/header.rs
++++ b/src/parser/hwpx/header.rs
+@@ -238,6 +238,8 @@ pub(super) fn parse_hwpx_header_with_plain_margin_units(
+     // 문서 설정 tail(`</hh:refList>` ~ `</hh:head>`)을 원본 그대로 보존.
+     // compatibleDocument/docOption/trackchageConfig 등은 본문과 무관한 전역
+     // 설정이라 헤더 재생성 시 splice 로 무손실 복원한다.
++    // `ns0:` 처럼 다른 접두사로 쓴 원본도 같은 구간을 표준 접두사로 보존한다.
++    let xml = &with_standard_prefixes(xml, xml);
+     doc_info.hwpx_head_tail = extract_head_tail(xml);
+     doc_info.memo_properties_xml = extract_memo_properties(xml);
+ 
+@@ -2126,7 +2128,7 @@ fn parse_bullet_hwpx(
+         }
+ 
+         if inner_end >= inner_start && inner_end <= xml.len() {
+-            bullet.raw_para_head = Some(xml[inner_start..inner_end].to_string());
++            bullet.raw_para_head = Some(with_standard_prefixes(xml, &xml[inner_start..inner_end]));
+         }
+     }
+ 
+@@ -2232,7 +2234,7 @@ fn parse_numbering(
+         // 무손실 splice 용 원본 paraHead 구간 보존(7수준 모델로 표현 못하는
+         // 8~10수준/checkable/형식문자열 포함). 경계가 깨졌으면 보존하지 않는다.
+         if inner_end >= inner_start && inner_end <= xml.len() {
+-            num.raw_para_heads = Some(xml[inner_start..inner_end].to_string());
++            num.raw_para_heads = Some(with_standard_prefixes(xml, &xml[inner_start..inner_end]));
+         }
+     }
+ 
+@@ -2240,6 +2242,45 @@ fn parse_numbering(
+     Ok(())
+ }
+ 
++/// `raw`(원본 header 의 일부) 의 태그 접두사를 직렬화기가 쓰는 표준 접두사(hh/hc/hp…)로
++/// 바꾼다. 원본이 같은 네임스페이스를 `ns0:` 처럼 다른 접두사로 썼을 때 splice 한 구간이
++/// 출력 루트에 선언되지 않은 접두사를 남기지 않게 한다. 표준 접두사 파일은 그대로 반환.
++fn with_standard_prefixes(xml: &str, raw: &str) -> String {
++    const STANDARD: [(&str, &str); 6] = [
++        ("http://www.hancom.co.kr/hwpml/2011/head", "hh"),
++        ("http://www.hancom.co.kr/hwpml/2011/core", "hc"),
++        ("http://www.hancom.co.kr/hwpml/2011/paragraph", "hp"),
++        ("http://www.hancom.co.kr/hwpml/2011/section", "hs"),
++        ("http://www.hancom.co.kr/hwpml/2011/app", "ha"),
++        ("http://www.hancom.co.kr/hwpml/2016/paragraph", "hp10"),
++    ];
++    // 루트 요소 여는 태그(선언부·주석 다음 첫 `<` + 영문자)의 xmlns:P="URI"
++    let root = xml
++        .match_indices('<')
++        .find(|(i, _)| xml[i + 1..].starts_with(|c: char| c.is_ascii_alphabetic()))
++        .and_then(|(i, _)| xml[i..].find('>').map(|e| &xml[i..i + e]))
++        .unwrap_or("");
++    let mut out = raw.to_string();
++    for decl in root.split("xmlns:").skip(1) {
++        let Some((prefix, rest)) = decl.split_once('=') else {
++            continue;
++        };
++        let uri = rest.trim_start_matches(['"', '\'']);
++        let Some(uri) = uri.split(['"', '\'']).next() else {
++            continue;
++        };
++        let Some((_, std)) = STANDARD.iter().find(|(u, _)| *u == uri) else {
++            continue;
++        };
++        if prefix != *std {
++            out = out
++                .replace(&format!("<{prefix}:"), &format!("<{std}:"))
++                .replace(&format!("</{prefix}:"), &format!("</{std}:"));
++        }
++    }
++    out
++}
++
+ fn parse_numbering_para_head_attrs(
+     e: &quick_xml::events::BytesStart,
+ ) -> (usize, NumberingHead, Option<u32>, String) {
+@@ -2681,6 +2722,30 @@ mod tests {
+         assert_eq!(numbering.heads[0].number_format, 1);
+     }
+ 
++    #[test]
++    fn settings_tail_takes_the_standard_prefix_when_the_file_uses_another() {
++        let xml = r#"<ns0:head xmlns:ns0="http://www.hancom.co.kr/hwpml/2011/head"><ns0:refList></ns0:refList><ns0:compatibleDocument><ns0:layoutCompatibility><ns0:char /></ns0:layoutCompatibility></ns0:compatibleDocument></ns0:head>"#;
++        let (doc_info, _) = parse_hwpx_header(xml).expect("parse");
++        assert_eq!(
++            doc_info.hwpx_head_tail.as_deref(),
++            Some(
++                r#"<hh:compatibleDocument><hh:layoutCompatibility><hh:char /></hh:layoutCompatibility></hh:compatibleDocument>"#
++            )
++        );
++    }
++
++    #[test]
++    fn raw_para_heads_take_the_standard_prefix_when_the_file_uses_another() {
++        let xml = r##"<?xml version="1.0"?><ns0:head xmlns:ns0="http://www.hancom.co.kr/hwpml/2011/head"><ns0:refList><ns0:numberings itemCnt="1"><ns0:numbering id="1" start="0"><ns0:paraHead start="1" level="1" numFormat="DIGIT">^1.</ns0:paraHead><ns0:paraHead level="2"/></ns0:numbering></ns0:numberings></ns0:refList></ns0:head>"##;
++        let (doc_info, _) = parse_hwpx_header(xml).expect("parse");
++        assert_eq!(
++            doc_info.numberings[0].raw_para_heads.as_deref(),
++            Some(
++                r#"<hh:paraHead start="1" level="1" numFormat="DIGIT">^1.</hh:paraHead><hh:paraHead level="2"/>"#
++            )
++        );
++    }
++
+     #[test]
+     fn numbering_raw_para_heads_captures_inner_verbatim_for_lossless_roundtrip() {
+         // Finding 21: 모델은 7수준만 표현하지만 HWPX 는 10수준 +
 diff --git a/src/renderer/layout/picture_footnote.rs b/src/renderer/layout/picture_footnote.rs
 index c521b87..b7f88cf 100644
 --- a/src/renderer/layout/picture_footnote.rs
