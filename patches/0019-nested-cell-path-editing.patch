@@ -36,6 +36,13 @@ Nested editing by cellPath (hwpedit 표 안의 표 / 글상자 안의 표)
   anchor paragraph is not the part's top and has no stored vpos (an edited paragraph)
   hangs from that paragraph (anchor y + offset) instead of the cell's valign/top (#2071),
   matching the space the composer reserves after it
+- sync_direct_owner_cell_for_picture: growing a cell for its picture syncs the table's
+  height only (sync_ctrl_height), not update_ctrl_dimensions — that rewrote the declared
+  width from the column solve, which for a table whose rows split columns differently
+  differs from the saved cell widths (53584 → 51052) and made every row "too wide"
+- invalid_declared_width_rows: when every complete row is wider than the declared width,
+  the declared width is the stale value — drop no rows (dropping all collapsed the grid
+  to 1800-unit default columns, text spilling out of its cells)
 diff --git a/src/document_core/commands/formatting.rs b/src/document_core/commands/formatting.rs
 index b06d343..974152d 100644
 --- a/src/document_core/commands/formatting.rs
@@ -178,7 +185,7 @@ index b06d343..974152d 100644
      /// mode: 0 = 앞 번호 목록에 이어 (기본), 1 = 이전 번호 목록에 이어, 2 = 새 번호 목록 시작
      /// start_num: mode=2일 때 시작 번호
 diff --git a/src/document_core/commands/object_ops/picture.rs b/src/document_core/commands/object_ops/picture.rs
-index 6f2cf59..08a3561 100644
+index 6f2cf59..0b3b0b7 100644
 --- a/src/document_core/commands/object_ops/picture.rs
 +++ b/src/document_core/commands/object_ops/picture.rs
 @@ -1522,6 +1522,9 @@ impl DocumentCore {
@@ -344,6 +351,48 @@ index 6f2cf59..08a3561 100644
  
                  self.mark_section_dirty(section_idx);
                  self.recompose_section(section_idx);
+@@ -2068,6 +2172,41 @@ mod issue_1151_cell_picture_insert_tests {
+             .unwrap_or_else(|| panic!("missing {key} in {res}"))
+     }
+ 
++    #[test]
++    fn a_picture_in_a_cell_keeps_the_declared_table_width() {
++        // [hwpedit] growing a cell for its picture changes the table's height only: the
++        // declared width (here a value no column solve would give) is left as saved.
++        let mut core = make_test_core();
++        let res = core.create_table_native(0, 0, 0, 2, 2).expect("create 2x2 table");
++        let para_idx = parse_idx(&res, "paraIdx");
++        let ctrl_idx = parse_idx(&res, "controlIdx");
++        fn table(core: &mut DocumentCore, p: usize, c: usize) -> &mut crate::model::table::Table {
++            match &mut core.document.sections[0].paragraphs[p].controls[c] {
++                Control::Table(t) => t,
++                _ => panic!("expected Control::Table"),
++            }
++        }
++        let t = table(&mut core, para_idx, ctrl_idx);
++        t.common.width = 12_345;
++        let before_h = t.common.height;
++        core.insert_picture_in_cell_native(
++            0,
++            para_idx,
++            0,
++            &[(ctrl_idx, 0, 0)],
++            &minimal_png(),
++            5000,
++            20000,
++            1,
++            1,
++            "png",
++        )
++        .expect("insert picture in cell");
++        let t = table(&mut core, para_idx, ctrl_idx);
++        assert_eq!(t.common.width, 12_345);
++        assert!(t.common.height > before_h, "{} → {}", before_h, t.common.height);
++    }
++
+     #[test]
+     fn issue1151_insert_picture_into_table_cell_is_floating_sibling() {
+         let mut core = make_test_core();
 diff --git a/src/document_core/commands/object_ops/shape.rs b/src/document_core/commands/object_ops/shape.rs
 index 9d327c4..49e0ed9 100644
 --- a/src/document_core/commands/object_ops/shape.rs
@@ -505,7 +554,7 @@ index 9d327c4..49e0ed9 100644
              applied
          };
 diff --git a/src/document_core/commands/object_ops/table.rs b/src/document_core/commands/object_ops/table.rs
-index 6a9f157..ae8cabb 100644
+index 6a9f157..db632ad 100644
 --- a/src/document_core/commands/object_ops/table.rs
 +++ b/src/document_core/commands/object_ops/table.rs
 @@ -153,7 +153,7 @@ impl DocumentCore {
@@ -517,6 +566,19 @@ index 6a9f157..ae8cabb 100644
          section: &mut crate::model::document::Section,
          parent_para_idx: usize,
          path: &[(usize, usize, usize)],
+@@ -216,7 +216,11 @@ impl DocumentCore {
+                 cell.height = synced_height;
+             }
+         }
+-        table.update_ctrl_dimensions();
++        // [hwpedit] 그림은 칸 높이만 바꾼다. update_ctrl_dimensions 는 열 폭 풀이로 표 너비까지
++        // 다시 쓰는데, 행마다 칸 경계가 다른 표에서는 그 값이 저장된 칸 폭 합과 달라(53584 → 51052)
++        // 모든 행이 「표보다 넓음」으로 버려져 열이 무너진다. 높이만 맞춘다.
++        let total_height = table.get_row_heights().iter().sum();
++        table.sync_ctrl_height(total_height);
+         let new_table_height = table.common.height as i32;
+         if let Some((vertical_pos, line_height_extra)) = line_seg_update {
+             if let Some(seg) = para.line_segs.first_mut() {
 diff --git a/src/document_core/commands/table_ops.rs b/src/document_core/commands/table_ops.rs
 index 4df68ec..6fbfb9b 100644
 --- a/src/document_core/commands/table_ops.rs
@@ -769,6 +831,89 @@ index df45864..213a1c5 100644
      /// 위치에 해당하는 글로벌 쪽 번호를 반환
      pub fn get_page_of_position_native(
          &self,
+diff --git a/src/model/table/tests.rs b/src/model/table/tests.rs
+index 58183dc..022570c 100644
+--- a/src/model/table/tests.rs
++++ b/src/model/table/tests.rs
+@@ -1417,3 +1417,21 @@ fn insert_column_inherits_shape_when_row_has_only_merged_cells() {
+         assert_inherited(cell, "insert_column");
+     }
+ }
++
++#[test]
++fn every_row_wider_than_the_declared_width_trusts_the_rows() {
++    // [hwpedit] 2×3, every row 10800 wide, declared 10000: the declared width is the
++    // stale value, not the rows — none are dropped from the column grid.
++    let mut table = make_table(2, 3);
++    table.common.width = 10_000;
++    assert!(table.invalid_declared_width_rows().is_empty());
++    // one outlier row among good ones is still dropped
++    let mut table = make_table(3, 3);
++    table.common.width = 10_800;
++    let idx = table.cell_index_at(1, 2).unwrap();
++    table.cells[idx].width = 9_000;
++    assert_eq!(
++        table.invalid_declared_width_rows().into_iter().collect::<Vec<_>>(),
++        vec![1]
++    );
++}
+diff --git a/src/model/table.rs b/src/model/table.rs
+index 406dd1b..550179a 100644
+--- a/src/model/table.rs
++++ b/src/model/table.rs
+@@ -693,6 +693,7 @@ impl Table {
+ 
+     fn declared_width_rows_exceeding(&self, tolerance: u64) -> std::collections::BTreeSet<u16> {
+         let mut invalid = std::collections::BTreeSet::new();
++        let mut complete_rows = 0usize;
+         let col_count = usize::from(self.col_count);
+         if col_count == 0 || self.common.width == 0 {
+             return invalid;
+@@ -719,13 +720,19 @@ impl Table {
+             }
+             // A short row can be closed by the table-width residual. A row
+             // wider than its persisted table cannot be a valid shared grid.
+-            if complete
+-                && next_col == col_count
+-                && total.saturating_sub(u64::from(self.common.width)) > tolerance
+-            {
+-                invalid.insert(row);
++            if complete && next_col == col_count {
++                complete_rows += 1;
++                if total.saturating_sub(u64::from(self.common.width)) > tolerance {
++                    invalid.insert(row);
++                }
+             }
+         }
++        // [hwpedit] 모든 행이 선언 너비보다 넓으면 틀린 쪽은 행이 아니라 선언 너비다
++        // (칸 높이만 바꾸며 표 너비를 열 폭 풀이로 다시 쓴 파일). 행을 다 버리면 열이
++        // 기본 폭으로 무너지므로, 그때는 아무 행도 버리지 않는다.
++        if complete_rows > 1 && invalid.len() == complete_rows {
++            invalid.clear();
++        }
+         invalid
+     }
+     /// [#5910] 병합 셀 선언 높이가 걸친 행들의 단일행 선언 합보다 **작을** 때, 한글이
+diff --git a/src/renderer/layout/table_partial.rs b/src/renderer/layout/table_partial.rs
+index d7b7c9c..7d2b641 100644
+--- a/src/renderer/layout/table_partial.rs
++++ b/src/renderer/layout/table_partial.rs
+@@ -3095,6 +3095,15 @@ impl LayoutEngine {
+                                             .map(|seg| hwpunit_to_px(seg.vertical_pos, self.dpi));
+                                         if let Some(vpos_px) = stored_flow_vpos {
+                                             content_top + vpos_px + v_off
++                                        } else if cut_units.is_some()
++                                            && picture_anchor_y > content_top + 1.0
++                                        {
++                                            // [hwpedit] 쪽에 걸친 셀의 조각에서 앵커 문단이 조각
++                                            // 맨 위가 아니고 쓸 저장 vpos 도 없으면(편집한 문단)
++                                            // 셀 valign 강제(#2071)는 맞지 않는다 — 그림이 조각
++                                            // 맨 위에 그려지고 자리는 문단 뒤에 비었다. 앵커
++                                            // 문단 자리에서 오프셋만큼 내려 그린다.
++                                            picture_anchor_y + v_off
+                                         } else {
+                                             // [#6782] **음수** 세로 오프셋이 그림을 칸 내용
+                                             // 영역 **위로 통째로** 밀어내면 한/글은 그 오프셋을
 diff --git a/src/wasm_api/tests.rs b/src/wasm_api/tests.rs
 index 72adaf6..29c3e26 100644
 --- a/src/wasm_api/tests.rs
@@ -793,23 +938,3 @@ index 72adaf6..29c3e26 100644
      assert!(
          cap_para.controls.iter().any(
              |c| matches!(c, Control::AutoNumber(an) if an.assigned_number == 1 && an.number == 1)
-diff --git a/src/renderer/layout/table_partial.rs b/src/renderer/layout/table_partial.rs
-index d7b7c9cba0..7d2b641d43 100644
---- a/src/renderer/layout/table_partial.rs
-+++ b/src/renderer/layout/table_partial.rs
-@@ -3095,6 +3095,15 @@ impl LayoutEngine {
-                                             .map(|seg| hwpunit_to_px(seg.vertical_pos, self.dpi));
-                                         if let Some(vpos_px) = stored_flow_vpos {
-                                             content_top + vpos_px + v_off
-+                                        } else if cut_units.is_some()
-+                                            && picture_anchor_y > content_top + 1.0
-+                                        {
-+                                            // [hwpedit] 쪽에 걸친 셀의 조각에서 앵커 문단이 조각
-+                                            // 맨 위가 아니고 쓸 저장 vpos 도 없으면(편집한 문단)
-+                                            // 셀 valign 강제(#2071)는 맞지 않는다 — 그림이 조각
-+                                            // 맨 위에 그려지고 자리는 문단 뒤에 비었다. 앵커
-+                                            // 문단 자리에서 오프셋만큼 내려 그린다.
-+                                            picture_anchor_y + v_off
-                                         } else {
-                                             // [#6782] **음수** 세로 오프셋이 그림을 칸 내용
-                                             // 영역 **위로 통째로** 밀어내면 한/글은 그 오프셋을
