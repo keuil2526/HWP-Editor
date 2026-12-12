@@ -799,7 +799,13 @@ impl Editor {
             self.refresh_page_actions(st.caret.is_some());
             self.set_enabled("equation", st.caret.is_some());
             self.refresh_shape_actions(st.loaded.is_some());
-            for a in ["object-props", "object-z", "shape-text", "picture-replace"] {
+            for a in [
+                "object-props",
+                "object-z",
+                "shape-text",
+                "picture-replace",
+                "picture-caption",
+            ] {
                 self.set_enabled(a, st.loaded.is_some());
             }
             self.refresh_cell_actions(matches!(st.caret, Some(Pos::Cell { .. })));
@@ -3770,10 +3776,18 @@ impl Editor {
             self.state.borrow_mut().object_drag = None;
             // shortcut: 오려 두기·복사하기 of objects are not there yet, so only 개체 속성
             let menu = gio::Menu::new();
-            let (picture, in_body) = self.selected_object().map_or((false, true), |(_, o)| {
-                (o.picture, matches!(o.pos, Pos::Body { .. }))
-            });
-            menu.append_section(None, &object_menu(picture, in_body));
+            let (picture, in_body, captioned) =
+                self.selected_object()
+                    .map_or((false, true, false), |(_, o)| {
+                        let captioned = self
+                            .state
+                            .borrow()
+                            .loaded
+                            .as_ref()
+                            .is_some_and(|l| l.doc.picture_has_caption(&o));
+                        (o.picture, matches!(o.pos, Pos::Body { .. }), captioned)
+                    });
+            menu.append_section(None, &object_menu(picture, in_body, captioned));
             let pop = gtk::PopoverMenu::from_model(Some(&menu));
             pop.set_parent(w);
             pop.set_has_arrow(false);
@@ -4600,12 +4614,18 @@ fn next_para(p: Pos) -> Option<Pos> {
 
 /// The 그림·도형 commands on right-click: 개체 속성, 그림 바꾸기 or 글자 넣기, 순서.
 /// `in_body`: 순서 is offered only for body objects (a 그림 in a cell has none of its own).
-pub(crate) fn object_menu(picture: bool, in_body: bool) -> gio::Menu {
+pub(crate) fn object_menu(picture: bool, in_body: bool, captioned: bool) -> gio::Menu {
     let m = gio::Menu::new();
     let props = gio::Menu::new();
     props.append(Some("개체 속성…"), Some("win.object-props"));
     if picture {
         props.append(Some("그림 바꾸기…"), Some("win.picture-replace"));
+        let caption = if captioned {
+            "캡션 지우기"
+        } else {
+            "캡션 넣기"
+        };
+        props.append(Some(caption), Some("win.picture-caption"));
     } else {
         props.append(Some("글자 넣기"), Some("win.shape-text"));
     }

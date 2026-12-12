@@ -43,6 +43,14 @@ Nested editing by cellPath (hwpedit 표 안의 표 / 글상자 안의 표)
 - invalid_declared_width_rows: when every complete row is wider than the declared width,
   the declared width is the stale value — drop no rows (dropping all collapsed the grid
   to 1800-unit default columns, text spilling out of its cells)
+- picture captions (캡션 넣기 on a picture): a new picture caption paragraph is
+  Paragraph::new_empty (one 10pt LINE_SEG, as table captions) with a 3mm gap, so its
+  height is measured; the cell-picture setter gets the same 「그림 [번호] 」 placeholder
+  as the body setter; a cell picture's caption runs carry the cell path + the picture
+  step (path cursor finds them); a cell grows for its picture's top/bottom caption,
+  and an 어울림 picture's visual bottom in the cell's content height (valign) counts
+  its caption band (자리 차지 already counts a bottom caption), so the caption is not
+  clipped at the cell bottom
 diff --git a/src/document_core/commands/formatting.rs b/src/document_core/commands/formatting.rs
 index b06d343..974152d 100644
 --- a/src/document_core/commands/formatting.rs
@@ -185,10 +193,30 @@ index b06d343..974152d 100644
      /// mode: 0 = 앞 번호 목록에 이어 (기본), 1 = 이전 번호 목록에 이어, 2 = 새 번호 목록 시작
      /// start_num: mode=2일 때 시작 번호
 diff --git a/src/document_core/commands/object_ops/picture.rs b/src/document_core/commands/object_ops/picture.rs
-index 6f2cf59..0b3b0b7 100644
+index 6f2cf59..0a0cd7c 100644
 --- a/src/document_core/commands/object_ops/picture.rs
 +++ b/src/document_core/commands/object_ops/picture.rs
-@@ -1522,6 +1522,9 @@ impl DocumentCore {
+@@ -1240,8 +1240,17 @@ impl DocumentCore {
+                         number_type: crate::model::control::AutoNumberType::Picture,
+                         ..Default::default()
+                     };
+-                    cap.paragraphs
+-                        .push(crate::model::paragraph::Paragraph::default());
++                    // [hwpedit] 줄 정보(LINE_SEG) 하나를 가진 빈 문단 — 표 캡션처럼. 줄 정보가
++                    // 없으면 캡션 높이가 0 으로 재어져, 셀 안 그림에서 셀이 캡션만큼 크지 않고
++                    // 캡션이 칸 아래에서 잘린다.
++                    let mut cap_para = crate::model::paragraph::Paragraph::new_empty();
++                    if let Some(ls) = cap_para.line_segs.first_mut() {
++                        ls.segment_width = pic.common.width as i32;
++                    }
++                    cap.paragraphs.push(cap_para);
++                    // [hwpedit] 캡션과 그림 사이 3mm — 표 캡션(set_table_properties)과 같은 값.
++                    // 한컴 그림 캡션 기본값과 같은지는 [미검증].
++                    cap.spacing = 850;
+                     // 캡션 텍스트 최대 폭 = 개체 폭
+                     cap.max_width = pic.common.width;
+                     pic.caption = Some(cap);
+@@ -1522,6 +1531,9 @@ impl DocumentCore {
                  right: (natural_width_px * 75) as i32,
                  bottom: (natural_height_px * 75) as i32,
              };
@@ -198,7 +226,7 @@ index 6f2cf59..0b3b0b7 100644
          }
  
          let section = &mut self.document.sections[section_idx];
-@@ -1579,6 +1582,7 @@ impl DocumentCore {
+@@ -1579,6 +1591,7 @@ impl DocumentCore {
          paragraph.char_count += 8;
      }
  
@@ -206,7 +234,7 @@ index 6f2cf59..0b3b0b7 100644
      pub fn insert_picture_native(
          &mut self,
          section_idx: usize,
-@@ -1594,6 +1598,82 @@ impl DocumentCore {
+@@ -1594,6 +1607,82 @@ impl DocumentCore {
          description: &str,
          paper_offset_x_hu: Option<i32>,
          paper_offset_y_hu: Option<i32>,
@@ -289,7 +317,7 @@ index 6f2cf59..0b3b0b7 100644
      ) -> Result<String, HwpError> {
          use crate::model::image::{CropInfo, ImageAttr, ImageEffect, Picture};
          use crate::model::paragraph::{CharShapeRef, LineSeg};
-@@ -1682,7 +1762,9 @@ impl DocumentCore {
+@@ -1682,7 +1771,9 @@ impl DocumentCore {
          };
  
          if !cell_path.is_empty() {
@@ -300,7 +328,7 @@ index 6f2cf59..0b3b0b7 100644
                  // === 글상자 내부 picture 분기 (#1322 maintainer fix) ===
                  // hitTest 의 글상자 sentinel path (`cellIdx=0`) 가 넘어온 경우에는
                  // Picture 를 body paragraph 의 sibling 으로 띄우지 않고, 실제 text_box
-@@ -1698,11 +1780,16 @@ impl DocumentCore {
+@@ -1698,11 +1789,16 @@ impl DocumentCore {
                  //   bits 15-17=width_criterion(4=Absolute),
                  //   bits 18-20=height_criterion(2=Absolute),
                  //   bits 21-23=text_wrap(0=Square)
@@ -318,7 +346,7 @@ index 6f2cf59..0b3b0b7 100644
                      vert_rel_to: VertRelTo::Para,
                      horz_rel_to: HorzRelTo::Para,
                      text_wrap: crate::model::shape::TextWrap::Square,
-@@ -1740,7 +1827,14 @@ impl DocumentCore {
+@@ -1740,7 +1836,14 @@ impl DocumentCore {
                          .controls
                          .insert(new_ctrl_idx, Control::Picture(Box::new(pic)));
                      target_para.ctrl_data_records.insert(new_ctrl_idx, None);
@@ -334,7 +362,7 @@ index 6f2cf59..0b3b0b7 100644
                      target_para.control_mask |= 0x00000800;
                      let logical_positions =
                          crate::document_core::helpers::find_logical_control_positions(target_para);
-@@ -1751,6 +1845,16 @@ impl DocumentCore {
+@@ -1751,6 +1854,16 @@ impl DocumentCore {
                          + 1;
                      (new_ctrl_idx, logical_after)
                  };
@@ -351,7 +379,7 @@ index 6f2cf59..0b3b0b7 100644
  
                  self.mark_section_dirty(section_idx);
                  self.recompose_section(section_idx);
-@@ -2068,6 +2172,41 @@ mod issue_1151_cell_picture_insert_tests {
+@@ -2068,6 +2181,41 @@ mod issue_1151_cell_picture_insert_tests {
              .unwrap_or_else(|| panic!("missing {key} in {res}"))
      }
  
@@ -554,10 +582,31 @@ index 9d327c4..49e0ed9 100644
              applied
          };
 diff --git a/src/document_core/commands/object_ops/table.rs b/src/document_core/commands/object_ops/table.rs
-index 6a9f157..db632ad 100644
+index 6a9f157..b322003 100644
 --- a/src/document_core/commands/object_ops/table.rs
 +++ b/src/document_core/commands/object_ops/table.rs
-@@ -153,7 +153,7 @@ impl DocumentCore {
+@@ -148,12 +148,28 @@ impl DocumentCore {
+             );
+             height
+         };
++        // [hwpedit] 위·아래 캡션은 셀 안에서 그림과 함께 자리를 차지한다 — 빼면 캡션이 셀
++        // 아래로 밀려 셀에 잘린다. 7200 dpi 의 px 는 HWPUNIT 와 같다.
++        let caption_height = match &pic.caption {
++            Some(c)
++                if matches!(
++                    c.direction,
++                    crate::model::shape::CaptionDirection::Top
++                        | crate::model::shape::CaptionDirection::Bottom
++                ) =>
++            {
++                (crate::renderer::composer::caption_height_px(&pic.caption, 7200.0).ceil() as u32)
++                    .saturating_add(c.spacing.max(0) as u32)
++            }
++            _ => 0,
++        };
+         vert_offset
+             .saturating_add(visual_height)
++            .saturating_add(caption_height)
              .saturating_add(padding_top.max(0) as u32)
              .saturating_add(padding_bottom.max(0) as u32)
      }
@@ -566,7 +615,7 @@ index 6a9f157..db632ad 100644
          section: &mut crate::model::document::Section,
          parent_para_idx: usize,
          path: &[(usize, usize, usize)],
-@@ -216,7 +216,11 @@ impl DocumentCore {
+@@ -216,7 +232,11 @@ impl DocumentCore {
                  cell.height = synced_height;
              }
          }
@@ -579,6 +628,36 @@ index 6a9f157..db632ad 100644
          let new_table_height = table.common.height as i32;
          if let Some((vertical_pos, line_height_extra)) = line_seg_update {
              if let Some(seg) = para.line_segs.first_mut() {
+@@ -1406,11 +1426,28 @@ impl DocumentCore {
+             };
+             let had_caption = pic.caption.is_some();
+             let caption_created = Self::apply_picture_props_inner(pic, props_json);
+-            caption_created || (had_caption && pic.caption.is_none())
++            (
++                caption_created || (had_caption && pic.caption.is_none()),
++                caption_created,
++            )
+         };
++        let (caption_changed, caption_created) = caption_changed;
+         if caption_changed {
+             crate::parser::assign_auto_numbers(&mut self.document);
+         }
++        if caption_created {
++            // [hwpedit] 본문 그림 setter(set_picture_properties_native)와 같은 「그림 [번호] 」
++            // 자리 글자 — 없으면 셀 그림 캡션은 번호 컨트롤만 있고 글자 대응이 비어 있다.
++            let section = &mut self.document.sections[section_idx];
++            let current_para = Self::resolve_cell_paragraph_mut(section, parent_para_idx, &path)?;
++            if let Some(Control::Picture(pic)) = current_para.controls.get_mut(inner_control_idx) {
++                if let Some(para) = pic.caption.as_mut().and_then(|c| c.paragraphs.first_mut()) {
++                    para.text = "그림  ".to_string();
++                    para.char_offsets = vec![0, 1, 2, 11];
++                    para.char_count = 13;
++                }
++            }
++        }
+         let section = &mut self.document.sections[section_idx];
+         Self::clamp_direct_owner_cell_picture_offsets(
+             section,
 diff --git a/src/document_core/commands/table_ops.rs b/src/document_core/commands/table_ops.rs
 index 4df68ec..6fbfb9b 100644
 --- a/src/document_core/commands/table_ops.rs
@@ -894,6 +973,79 @@ index 406dd1b..550179a 100644
          invalid
      }
      /// [#5910] 병합 셀 선언 높이가 걸친 행들의 단일행 선언 합보다 **작을** 때, 한글이
+diff --git a/src/renderer/layout/picture_footnote.rs b/src/renderer/layout/picture_footnote.rs
+index c521b87..b7f88cf 100644
+--- a/src/renderer/layout/picture_footnote.rs
++++ b/src/renderer/layout/picture_footnote.rs
+@@ -591,7 +591,20 @@ impl LayoutEngine {
+                     (cx, cw, cy)
+                 }
+             };
+-            let caption_cell_ctx = cell_ctx.cloned().or_else(|| {
++            // [hwpedit] 셀(글상자) 안 그림의 캡션 글은 셀 문단이 아니라 그 그림의 캡션이다 —
++            // 셀 경로 뒤에 그림 한 칸을 이어야 캡션 캐럿·클릭이 경로로 찾아진다. 셀 경로만
++            // 주면 캡션 글이 셀 문단 글로 잡혀 경로 커서를 못 찾는다.
++            let caption_cell_ctx = cell_ctx.cloned().map(|mut ctx| {
++                if let Some(ci) = control_index {
++                    ctx.path.push(super::CellPathEntry {
++                        control_index: ci,
++                        cell_index: 0,
++                        cell_para_index: 0,
++                        text_direction: 0,
++                    });
++                }
++                ctx
++            }).or_else(|| {
+                 para_index.map(|pi| super::CellContext {
+                     in_textbox: false,
+                     parent_para_index: pi,
+diff --git a/src/renderer/layout/table_layout.rs b/src/renderer/layout/table_layout.rs
+index 5360444..5e9dc21 100644
+--- a/src/renderer/layout/table_layout.rs
++++ b/src/renderer/layout/table_layout.rs
+@@ -2244,6 +2244,25 @@ impl LayoutEngine {
+             .fold(0.0, f64::max)
+     }
+ 
++    /// [hwpedit] 위·아래 캡션이 그림과 함께 차지하는 세로 띠(캡션 높이 + 간격). 셀 내용
++    /// 높이에 이것이 빠지면 셀이 캡션만큼 커도 세로 정렬이 그림만 가운데 두어 캡션이
++    /// 칸 아래로 밀려 잘린다.
++    fn picture_caption_band_px(&self, pic: &crate::model::image::Picture) -> f64 {
++        match &pic.caption {
++            Some(c)
++                if matches!(
++                    c.direction,
++                    crate::model::shape::CaptionDirection::Top
++                        | crate::model::shape::CaptionDirection::Bottom
++                ) =>
++            {
++                crate::renderer::composer::caption_height_px(&pic.caption, self.dpi)
++                    + hwpunit_to_px(c.spacing as i32, self.dpi)
++            }
++            _ => 0.0,
++        }
++    }
++
+     pub(crate) fn paragraph_cell_non_inline_controls_flow_height(
+         &self,
+         controls: &[Control],
+@@ -2435,7 +2454,15 @@ impl LayoutEngine {
+                     .controls
+                     .iter()
+                     .map(|ctrl| match ctrl {
+-                        Control::Picture(pic) => self.cell_wrap_object_visual_bottom(&pic.common),
++                        Control::Picture(pic) => {
++                            // [hwpedit] 위·아래 캡션은 그림 아래(위)로 이어지는 같은 개체다.
++                            let b = self.cell_wrap_object_visual_bottom(&pic.common);
++                            if b > 0.0 {
++                                b + self.picture_caption_band_px(pic)
++                            } else {
++                                b
++                            }
++                        }
+                         Control::Shape(shape) => {
+                             self.cell_wrap_object_visual_bottom(shape.common())
+                         }
 diff --git a/src/renderer/layout/table_partial.rs b/src/renderer/layout/table_partial.rs
 index d7b7c9c..7d2b641 100644
 --- a/src/renderer/layout/table_partial.rs

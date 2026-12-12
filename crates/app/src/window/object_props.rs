@@ -269,6 +269,31 @@ impl Editor {
             });
         });
         self.win.add_action(&a);
+        // 그림 캡션 넣기·지우기: 넣으면 캐럿이 「그림 N」 뒤로 가서 바로 이어 쓴다
+        let a = gio::SimpleAction::new("picture-caption", None);
+        let weak = Rc::downgrade(self);
+        a.connect_activate(move |_, _| {
+            let Some(ed) = weak.upgrade() else { return };
+            let Some((page, o)) = ed.selected_object().filter(|(_, o)| o.picture) else {
+                ed.toast("캡션을 달 그림을 먼저 고르세요");
+                return;
+            };
+            let captioned = ed
+                .state
+                .borrow()
+                .loaded
+                .as_ref()
+                .is_some_and(|l| l.doc.picture_has_caption(&o));
+            ed.state.borrow_mut().caret = Some(o.pos);
+            if captioned {
+                ed.edit(move |d, _, _| d.remove_picture_caption(&o).map(|_| Some(o.pos)));
+                ed.select_object(Some((page, o.pos, o.control)));
+            } else {
+                ed.select_object(None);
+                ed.edit(move |d, _, _| d.insert_picture_caption(&o).map(Some));
+            }
+        });
+        self.win.add_action(&a);
         // 도형 안에 글자 넣기
         let a = gio::SimpleAction::new("shape-text", None);
         let weak = Rc::downgrade(self);

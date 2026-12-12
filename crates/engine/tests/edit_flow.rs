@@ -3860,7 +3860,10 @@ fn a_cell_picture_on_the_second_page_of_a_split_cell_hangs_from_its_paragraph() 
     let line = d.caret_rect(o.pos.with_offset(0)).unwrap();
     assert!(pg > 0 && line.page == pg, "{pg} {line:?}");
     let cell_top = line.cell.unwrap().1;
-    assert!(line.y > cell_top + 100.0, "anchor not at the part's top: {line:?}");
+    assert!(
+        line.y > cell_top + 100.0,
+        "anchor not at the part's top: {line:?}"
+    );
     let want = line.y + 20.0 * 96.0 / 25.4;
     assert!((o.rect.1 - want).abs() < 3.0, "{:?} want y {want}", o.rect);
     let next = d.caret_rect(o.pos.with_para(o.pos.para() + 1)).unwrap();
@@ -3870,4 +3873,68 @@ fn a_cell_picture_on_the_second_page_of_a_split_cell_hangs_from_its_paragraph() 
         next.y >= bottom - 1.0 && next.y < bottom + 40.0,
         "{next:?} picture bottom {bottom}"
     );
+}
+
+#[test]
+fn pictures_take_a_caption_in_the_body_and_in_a_cell() {
+    let mut d = open(&blank());
+    let png = include_bytes!("../../app/examples/lab-picture.png");
+    let a = d.insert_text(START, "본문").unwrap();
+    d.insert_picture(a, png, "png", (120, 60), 30.0).unwrap();
+    let c = d.create_table(START, 1, 1).unwrap();
+    d.insert_picture(c, png, "png", (120, 60), 30.0).unwrap();
+    let caption_text = |d: &Document, at: Pos| {
+        let end = at.with_offset(d.para_len(at));
+        d.text_in(Range {
+            start: at.with_offset(0),
+            end,
+        })
+        .unwrap()
+    };
+    let objs = d.objects_on_page(0);
+    assert_eq!(objs.len(), 2, "{objs:?}");
+    let mut at = Vec::new();
+    for o in objs {
+        assert!(!d.picture_has_caption(&o));
+        let cap = d.insert_picture_caption(&o).unwrap();
+        assert!(d.picture_has_caption(&o));
+        assert!(
+            caption_text(&d, cap).contains("그림"),
+            "{:?}",
+            caption_text(&d, cap)
+        );
+        let end = d.insert_text(cap, " 실험 장치").unwrap();
+        assert!(caption_text(&d, end).ends_with("실험 장치"));
+        // the caption has a caret on the page, below the picture
+        let r = d.caret_rect(end).unwrap();
+        let o = d
+            .objects_on_page(0)
+            .into_iter()
+            .find(|x| x.pos == o.pos)
+            .unwrap();
+        assert!(r.y >= o.rect.1 + o.rect.3 - 1.0, "{r:?} {:?}", o.rect);
+        // in a cell, the cell grows to hold the caption (not clipped at its bottom)
+        if let Some((_, cy, _, ch)) = r.cell {
+            assert!(r.y + r.height <= cy + ch + 0.5, "{r:?}");
+        }
+        at.push((o, end));
+    }
+    assert!(d.insert_picture_caption(&at[0].0).is_err());
+    for (f, back) in reopen_both(&d) {
+        for (o, end) in &at {
+            let b = back
+                .objects_on_page(0)
+                .into_iter()
+                .find(|x| x.pos == o.pos)
+                .unwrap();
+            assert!(back.picture_has_caption(&b), "{f:?}");
+            assert!(caption_text(&back, *end).ends_with("실험 장치"), "{f:?}");
+        }
+    }
+    for (o, _) in &at {
+        d.remove_picture_caption(o).unwrap();
+        assert!(!d.picture_has_caption(o));
+    }
+    d.undo(START).unwrap();
+    assert!(d.picture_has_caption(&at[1].0));
 }

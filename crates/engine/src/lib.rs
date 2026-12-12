@@ -1866,6 +1866,8 @@ impl Document {
                     Control::Shape(s) if cell == 0 => {
                         Some(&s.drawing()?.text_box.as_ref()?.paragraphs)
                     }
+                    // a 그림's 캡션 (a picture has no cells: its `cell` 0 is the caption)
+                    Control::Picture(p) if cell == 0 => Some(&p.caption.as_ref()?.paragraphs),
                     _ => None,
                 }
             }
@@ -1884,6 +1886,7 @@ impl Document {
                         Control::Shape(s) if cell == 0 => {
                             &s.drawing()?.text_box.as_ref()?.paragraphs
                         }
+                        Control::Picture(p) if cell == 0 => &p.caption.as_ref()?.paragraphs,
                         _ => return None,
                     };
                     para = cell_para;
@@ -5158,6 +5161,66 @@ impl Document {
         Ok(cap.with_offset(self.para_len(cap)))
     }
 
+    /// Whether the 그림 `o` has a 캡션.
+    pub fn picture_has_caption(&self, o: &ObjectBox) -> bool {
+        o.picture
+            && self
+                .object_props_json(o)
+                .is_ok_and(|v| v.get("hasCaption").and_then(Value::as_bool) == Some(true))
+    }
+
+    /// The first paragraph of the 그림 `o`'s 캡션 (rhwp edits it as the picture's `cell` 0).
+    fn picture_caption_pos(o: &ObjectBox) -> Option<Pos> {
+        let (section, parent_para, path) = object_place(o);
+        Some(match path {
+            None => Pos::Cell {
+                section,
+                parent_para,
+                control: o.control,
+                cell: 0,
+                cell_para: 0,
+                offset: 0,
+            },
+            Some(path) => {
+                let mut steps = path.steps();
+                steps.push((o.control, 0, 0));
+                Pos::Nested {
+                    section,
+                    parent_para,
+                    path: CellPath::new(&steps)?,
+                    offset: 0,
+                }
+            }
+        })
+    }
+
+    /// 캡션 넣기 for the 그림 `o`: Hwp's 「그림 N」 caption below it (rhwp numbers it).
+    /// Returns the caret at the end of the caption text, ready to type after the number.
+    pub fn insert_picture_caption(&mut self, o: &ObjectBox) -> Result<Pos, EngineError> {
+        if !o.picture {
+            return Err(EngineError("그림을 고르세요".into()));
+        }
+        if self.picture_has_caption(o) {
+            return Err(EngineError("이미 캡션이 있습니다".into()));
+        }
+        let cap = Self::picture_caption_pos(o)
+            .ok_or_else(|| EngineError("너무 깊이 들어간 그림입니다".into()))?;
+        self.mutate(Step::Other, cap, |core| {
+            set_object_props_in(core, o, r#"{"hasCaption":true}"#)
+        })?;
+        Ok(cap.with_offset(self.para_len(cap)))
+    }
+
+    /// 캡션 지우기 for the 그림 `o`.
+    pub fn remove_picture_caption(&mut self, o: &ObjectBox) -> Result<(), EngineError> {
+        if !self.picture_has_caption(o) {
+            return Err(EngineError("캡션이 없습니다".into()));
+        }
+        self.mutate(Step::Other, o.pos, |core| {
+            set_object_props_in(core, o, r#"{"hasCaption":false}"#)
+        })
+    }
+
     /// 캡션 지우기 for the table holding `at` (a cell or its caption). Returns the caret
     /// in the table's first cell.
     pub fn remove_table_caption(&mut self, at: Pos) -> Result<Pos, EngineError> {
@@ -6725,6 +6788,7 @@ fn container_paras_mut(
         paras = match paras.get_mut(para)?.controls.get_mut(control)? {
             Control::Table(t) => &mut t.cells.get_mut(cell)?.paragraphs,
             Control::Shape(s) if cell == 0 => &mut s.drawing_mut()?.text_box.as_mut()?.paragraphs,
+            Control::Picture(p) if cell == 0 => &mut p.caption.as_mut()?.paragraphs,
             _ => return None,
         };
         para = cell_para;
